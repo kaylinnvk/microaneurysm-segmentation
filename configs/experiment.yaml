@@ -1,0 +1,15 @@
+experiment:
+  name: baseline
+  seed: 42
+
+training:
+  batch_size: 8
+  epochs: 50
+  learning_rate: 0.0001
+
+runtime:
+  device: auto
+  num_workers: 2
+
+output:
+  directory: outputs/

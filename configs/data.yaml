@@ -1,0 +1,11 @@
+dataset:
+  name: ddr
+  root: data/raw/ddr
+  splits: data/splits/ddr
+
+preprocessing:
+  image_size: [1024, 1024]
+
+patches:
+  size: 256
+  stride: 128

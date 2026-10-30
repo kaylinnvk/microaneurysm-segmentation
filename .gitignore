@@ -1,3 +1,40 @@
+# ==========================================
+# Microaneurysm Segmentation Project
+# ==========================================
+
+# Datasets (large files, stored locally)
+# Keep data/splits/ tracked in Git
+/data/raw/
+/data/processed/
+/data/external/
+
+# Model checkpoints and weights
+/checkpoints/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+
+# Training outputs and experiment artifacts
+/outputs/
+/runs/
+/wandb/
+/lightning_logs/
+/mlruns/
+/tensorboard/
+
+# Local configuration and secrets
+.env.*
+!.env.example
+
+# IDE-specific local settings
+.vscode/
+.idea/
+
+# Temporary files
+*.tmp
+*.temp
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]
