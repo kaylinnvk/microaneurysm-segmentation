@@ -1,243 +1,146 @@
-"""Tests for the retinal image dataset loader."""
+"""Tests for the retinal image and patch dataset loaders."""
 
 import csv
+from pathlib import Path
+
 import numpy as np
 from PIL import Image
 import pytest
 import torch
 from torch.utils.data import DataLoader
 
-from src.data_processing.datasets import RetinalDataset, PatchDataset
+from src.data_processing.datasets import PatchDataset, RetinalDataset
 
 
-@pytest.mark.parametrize(
-    "dataset,split,expected_count",
-    [
-        ("ddr", "train", 383),
-        ("ddr", "valid", 149),
-        ("ddr", "test", 225),
-        ("idrid", "train", 54),
-        ("idrid", "test", 27),
-    ],
-)
-def test_dataset_length(dataset, split, expected_count):
-    ds = RetinalDataset(dataset, split)
-    assert len(ds) == expected_count
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
-
-@pytest.mark.parametrize("dataset", ["ddr", "idrid"])
-def test_coarse_mode(dataset):
-    ds = RetinalDataset(dataset, "train", mode="coarse")
-    sample = ds[0]
-
-    assert sample["image"].shape == (3, 1024, 1024)
-    assert sample["mask"].shape == (1, 1024, 1024)
-
-    assert sample["image"].dtype == torch.float32
-    assert sample["mask"].dtype == torch.float32
-
-    assert torch.all((sample["image"] >= 0) & (sample["image"] <= 1))
-    assert torch.all((sample["mask"] == 0) | (sample["mask"] == 1))
-
-    assert isinstance(sample["image_id"], str)
-
-
-@pytest.mark.parametrize("dataset", ["ddr", "idrid"])
-def test_original_mode(dataset):
-    ds = RetinalDataset(dataset, "train", mode="original")
-    sample = ds[0]
-
-    assert sample["image"].shape[0] == 3
-    assert sample["mask"].shape[0] == 1
-    assert sample["image"].shape[1:] == sample["mask"].shape[1:]
-
-
-def test_dataloader():
-    ds = RetinalDataset("ddr", "train", mode="coarse")
-
-    loader = DataLoader(
-        ds,
-        batch_size=2,
-        shuffle=False,
-        num_workers=0,
-    )
-
-    batch = next(iter(loader))
-
-    assert batch["image"].shape == (2, 3, 1024, 1024)
-    assert batch["mask"].shape == (2, 1, 1024, 1024)
-    assert len(batch["image_id"]) == 2
-
-
-def test_invalid_dataset():
-    with pytest.raises(ValueError):
-        RetinalDataset("unknown", "train")
-
-
-def test_invalid_split():
-    with pytest.raises(ValueError):
-        RetinalDataset("idrid", "valid")
-
-
-def test_invalid_mode():
-    with pytest.raises(ValueError):
-        RetinalDataset("ddr", "train", mode="invalid")
-
-
-@pytest.mark.parametrize("dataset", ["ddr", "idrid"])
-def test_coarse_metadata(dataset):
-    ds = RetinalDataset(dataset, "train", mode="coarse")
-    sample = ds[0]
-
-    metadata = sample["metadata"]
-
-    original_h, original_w = metadata["original_size"]
-    resized_h, resized_w = metadata["resized_size"]
-    top, left, bottom, right = metadata["padding"]
-
-    assert original_h > 0 and original_w > 0
-    assert resized_h + top + bottom == 1024
-    assert resized_w + left + right == 1024
-
-    assert metadata["scale_x"] == pytest.approx(
-        resized_w / original_w
-    )
-    assert metadata["scale_y"] == pytest.approx(
-        resized_h / original_h
-    )
-
-
-@pytest.mark.parametrize("dataset", ["ddr", "idrid"])
-def test_original_metadata(dataset):
-    ds = RetinalDataset(dataset, "train", mode="original")
-    sample = ds[0]
-
-    metadata = sample["metadata"]
-
-    assert metadata["original_size"] == metadata["resized_size"]
-    assert metadata["scale_x"] == 1.0
-    assert metadata["scale_y"] == 1.0
-    assert metadata["padding"] == (0, 0, 0, 0)
-
-def test_valid_mask_output():
-    ds = RetinalDataset("ddr", "train", mode="coarse")
-    sample = ds[0]
-
-    valid = sample["valid_mask"]
-
-    assert valid.shape == (1, 1024, 1024)
-    assert valid.dtype == torch.float32
-    assert torch.all((valid == 0) | (valid == 1))
-    assert valid.sum() > 0
 
 @pytest.fixture
-def tiny_patch_dataset(tmp_path):
-    """Create a small artificial dataset with two retinal images."""
-    image_dir = tmp_path / "data/raw/ddr/images/train"
-    mask_dir = tmp_path / "data/raw/ddr/masks/train/microaneurysms"
-    split_dir = tmp_path / "data/splits/ddr"
-
-    image_dir.mkdir(parents=True)
-    mask_dir.mkdir(parents=True)
-    split_dir.mkdir(parents=True)
-
+def tiny_dataset(tmp_path):
+    """Create two RGB images, binary masks, and DDR/IDRiD manifests."""
     rows = []
-
-    for index in range(2):
-        name = f"sample_{index}"
-
-        image = Image.new("RGB", (64, 64), (120, 80, 60))
-        image_path = image_dir / f"{name}.jpg"
-        image.save(image_path)
-
-        mask = np.zeros((64, 64), dtype=np.uint8)
-
-        # The first image has an annotation.
-        # The second image is completely negative.
+    for index, (width, height) in enumerate(((12, 8), (8, 8))):
+        image_path = tmp_path / "data/raw/ddr/images/train" / f"sample_{index}.jpg"
+        mask_path = tmp_path / "data/raw/ddr/masks/train/microaneurysms" / f"sample_{index}.tif"
+        image_path.parent.mkdir(parents=True, exist_ok=True)
+        mask_path.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (width, height), (120, 80, 60)).save(image_path)
+        mask = np.zeros((height, width), dtype=np.uint8)
         if index == 0:
-            mask[5:10, 5:10] = 255
-
-        mask_path = mask_dir / f"{name}.tif"
+            mask[1:3, 2:4] = 255
         Image.fromarray(mask).save(mask_path)
-
         rows.append({
-            "image_id": name,
+            "image_id": f"sample_{index}",
             "image_path": image_path.relative_to(tmp_path).as_posix(),
             "mask_path": mask_path.relative_to(tmp_path).as_posix(),
         })
 
-    with (split_dir / "train.csv").open(
-        "w", newline="", encoding="utf-8"
-    ) as f:
-        writer = csv.DictWriter(
-            f, fieldnames=["image_id", "image_path", "mask_path"]
-        )
-        writer.writeheader()
-        writer.writerows(rows)
-
+    for dataset in ("ddr", "idrid"):
+        split_dir = tmp_path / "data/splits" / dataset
+        split_dir.mkdir(parents=True)
+        with (split_dir / "train.csv").open("w", newline="", encoding="utf-8") as file:
+            writer = csv.DictWriter(file, fieldnames=rows[0].keys())
+            writer.writeheader()
+            writer.writerows(rows)
     return tmp_path
 
 
-def test_patch_dataset_grid(tiny_patch_dataset):
-    ds = PatchDataset(
-        dataset="ddr",
-        split="train",
-        sampling="grid",
-        patch_size=32,
-        stride=32,
-        root=tiny_patch_dataset,
-    )
-
-    # Four patches per image, two images.
-    assert len(ds) == 8
-
+@pytest.mark.parametrize("dataset", ["ddr", "idrid"])
+def test_retinal_dataset_coarse_mode(tiny_dataset, dataset):
+    ds = RetinalDataset(dataset, "train", mode="coarse", image_size=(8, 12), root=tiny_dataset)
     sample = ds[0]
-    assert sample["image"].shape == (3, 32, 32)
-    assert sample["mask"].shape == (1, 32, 32)
-    assert sample["coordinate"].shape == (2,)
+
+    assert len(ds) == 2
+    assert sample["image"].shape == (3, 8, 12)
+    assert sample["mask"].shape == (1, 8, 12)
+    assert sample["valid_mask"].shape == (1, 8, 12)
+    assert sample["image"].dtype == sample["mask"].dtype == torch.float32
+    assert torch.all((sample["image"] >= 0) & (sample["image"] <= 1))
+    assert torch.equal(sample["mask"], (sample["mask"] > 0).float())
+    assert torch.equal(sample["valid_mask"], (sample["valid_mask"] > 0).float())
+    assert sample["valid_mask"].sum() == 96
+    assert sample["image_id"] == "sample_0"
+    assert sample["metadata"] == {
+        "original_size": (8, 12), "resized_size": (8, 12),
+        "scale_x": 1.0, "scale_y": 1.0, "padding": (0, 0, 0, 0),
+    }
 
 
-def test_patch_dataset_balanced(tiny_patch_dataset):
-    ds = PatchDataset(
-        dataset="ddr",
-        split="train",
-        sampling="balanced",
-        patch_size=32,
-        stride=32,
-        patches_per_image=2,
-        positive_fraction=0.5,
-        root=tiny_patch_dataset,
-    )
+def test_retinal_dataset_coarse_metadata_and_dataloader(tiny_dataset):
+    ds = RetinalDataset("ddr", "train", mode="coarse", image_size=(12, 12), root=tiny_dataset)
+    sample = ds[0]
+    assert sample["metadata"]["resized_size"] == (8, 12)
+    assert sample["metadata"]["padding"] == (2, 0, 2, 0)
+    assert sample["valid_mask"].sum() == 96
 
-    assert len(ds) == 4
-
-    positives = sum(
-        ds[i]["mask"].sum().item() > 0
-        for i in range(len(ds))
-    )
-
-    assert positives >= 1
+    batch = next(iter(DataLoader(ds, batch_size=2, shuffle=False, num_workers=0)))
+    assert batch["image"].shape == (2, 3, 12, 12)
+    assert batch["mask"].shape == (2, 1, 12, 12)
+    assert batch["valid_mask"].shape == (2, 1, 12, 12)
+    assert batch["image_id"] == ["sample_0", "sample_1"]
 
 
-def test_patch_dataset_dataloader(tiny_patch_dataset):
-    ds = PatchDataset(
-        dataset="ddr",
-        split="train",
-        sampling="grid",
-        patch_size=32,
-        stride=32,
-        root=tiny_patch_dataset,
-    )
+@pytest.mark.parametrize("dataset", ["ddr", "idrid"])
+def test_retinal_dataset_original_mode(tiny_dataset, dataset):
+    sample = RetinalDataset(dataset, "train", mode="original", root=tiny_dataset)[0]
+    assert sample["image"].shape == (3, 8, 12)
+    assert sample["mask"].shape == sample["valid_mask"].shape == (1, 8, 12)
+    assert sample["mask"].sum() == 4
+    assert torch.all(sample["valid_mask"] == 1)
+    assert sample["metadata"] == {
+        "original_size": (8, 12), "resized_size": (8, 12),
+        "scale_x": 1.0, "scale_y": 1.0, "padding": (0, 0, 0, 0),
+    }
 
-    loader = DataLoader(
-        ds,
-        batch_size=2,
-        shuffle=False,
-        num_workers=0,
-    )
 
-    batch = next(iter(loader))
+@pytest.mark.parametrize(
+    ("dataset", "split", "mode"),
+    [("unknown", "train", "coarse"), ("idrid", "valid", "coarse"), ("ddr", "train", "invalid")],
+)
+def test_retinal_dataset_validation(dataset, split, mode):
+    with pytest.raises(ValueError):
+        RetinalDataset(dataset, split, mode=mode)
 
-    assert batch["image"].shape == (2, 3, 32, 32)
-    assert batch["mask"].shape == (2, 1, 32, 32)
+
+def test_patch_dataset_grid_and_dataloader(tiny_dataset):
+    ds = PatchDataset("ddr", "train", sampling="grid", patch_size=4, stride=4, root=tiny_dataset)
+    assert len(ds) == 10  # Six patches for 12x8, four for 8x8.
+    sample = ds[0]
+    assert sample["image"].shape == (3, 4, 4)
+    assert sample["mask"].shape == (1, 4, 4)
+    assert sample["mask"].sum() == 4
+    assert sample["coordinate"].tolist() == [0, 0]
+    assert sample["image_id"] == "sample_0"
+
+    batch = next(iter(DataLoader(ds, batch_size=2, shuffle=False, num_workers=0)))
+    assert batch["image"].shape == (2, 3, 4, 4)
+    assert batch["mask"].shape == (2, 1, 4, 4)
     assert batch["coordinate"].shape == (2, 2)
+
+
+def test_patch_dataset_balanced_sampling(tiny_dataset):
+    ds = PatchDataset(
+        "ddr", "train", sampling="balanced", patch_size=4, stride=4,
+        patches_per_image=2, positive_fraction=0.5, root=tiny_dataset,
+    )
+    assert len(ds) == 4
+    assert any(ds[index]["mask"].sum() > 0 for index in range(len(ds)))
+
+
+@pytest.mark.parametrize(
+    ("dataset", "split", "mode"),
+    [
+        ("ddr", "train", "coarse"),
+        ("idrid", "train", "original"),
+    ],
+)
+def test_real_dataset_integration_when_available(dataset, split, mode):
+    """Keep a smoke test for local raw data without requiring it in CI."""
+    manifest = PROJECT_ROOT / "data/splits" / dataset / f"{split}.csv"
+    with manifest.open(newline="", encoding="utf-8") as file:
+        sample_paths = next(csv.DictReader(file))
+    if not all((PROJECT_ROOT / sample_paths[key]).is_file() for key in ("image_path", "mask_path")):
+        pytest.skip(f"First {dataset.upper()} image or mask is not available")
+    sample = RetinalDataset(dataset, split, mode=mode)[0]
+    assert sample["image"].shape[0] == 3
+    assert sample["mask"].shape[0] == sample["valid_mask"].shape[0] == 1
