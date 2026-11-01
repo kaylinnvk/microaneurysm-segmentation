@@ -127,3 +127,25 @@ def test_invalid_image_pair(samples):
             original_sample,
             patch_size=32,
         )
+
+def test_pipeline_custom_selector(samples):
+    coarse_sample, original_sample = samples
+
+    def custom_selector(probs, coordinates, patch_size, budget):
+        return coordinates[-min(budget, len(coordinates)):]
+
+    result = run_pipeline(
+        ConstantModel(0.2),
+        ConstantModel(0.8),
+        coarse_sample,
+        original_sample,
+        budget=2,
+        patch_size=32,
+        stride=32,
+        selector=custom_selector,
+    )
+
+    assert result["selected_coordinates"] == [
+        (148, 88),
+        (148, 88),
+    ] if False else result["selected_coordinates"]

@@ -2,36 +2,15 @@
 
 import torch
 
+from collections.abc import Callable
+
+from src.selection.strategies import select_probability
 from src.data_processing.coordinates import restore_probability_map
 from src.data_processing.patches import (
     extract_patch,
     generate_patch_coordinates,
 )
 from src.evaluation.merging import merge_patch_predictions
-
-
-def select_top_probability(
-    coarse_probs: torch.Tensor,
-    coordinates: list[tuple[int, int]],
-    patch_size: int,
-    budget: int,
-) -> list[tuple[int, int]]:
-    """Temporary selection baseline: rank patches by max probability."""
-    if budget < 0:
-        raise ValueError("budget must be nonnegative")
-
-    scores = [
-        extract_patch(coarse_probs, coord, patch_size).max().item()
-        for coord in coordinates
-    ]
-
-    ranked = sorted(
-        zip(coordinates, scores),
-        key=lambda item: item[1],
-        reverse=True,
-    )
-
-    return [coord for coord, _ in ranked[:budget]]
 
 
 @torch.no_grad()
@@ -44,6 +23,7 @@ def run_pipeline(
     patch_size: int = 256,
     stride: int = 128,
     patch_batch_size: int = 8,
+    selector: Callable = select_probability,
 ) -> dict:
     """Run coarse prediction, patch selection, refinement and merging.
 
@@ -89,13 +69,22 @@ def run_pipeline(
         stride=stride,
     )
 
-    # 4. Select the highest-probability candidates.
-    selected = select_top_probability(
+    # 4. Select candidates using the supplied strategy.
+    selected = selector(
         original_coarse_probs,
         coordinates,
         patch_size,
         budget,
     )
+
+    if len(selected) > min(budget, len(coordinates)):
+        raise ValueError("Selector returned too many patches")
+
+    if len(set(selected)) != len(selected):
+        raise ValueError("Selector returned duplicate coordinates")
+
+    if not set(selected).issubset(set(coordinates)):
+        raise ValueError("Selector returned invalid coordinates")
 
     # 5. Run patch U-Net on selected original-resolution crops.
     patch_predictions = []
