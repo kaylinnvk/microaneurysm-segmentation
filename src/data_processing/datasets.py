@@ -100,12 +100,14 @@ class RetinalDataset(Dataset):
         original_w, original_h = image.size
 
         if self.mode == "coarse":
-            image, mask, metadata = resize_and_pad(
+            image, mask, valid_mask, metadata = resize_and_pad(
                 image,
                 mask,
                 target_size=self.image_size,
             )
         else:
+            valid_mask = Image.new("L", image.size, 1)
+
             metadata = {
                 "original_size": (original_h, original_w),
                 "resized_size": (original_h, original_w),
@@ -130,9 +132,18 @@ class RetinalDataset(Dataset):
             mask_array[None, ...]
         )
 
+        # Valid mask
+        valid_array = (
+            np.asarray(valid_mask, dtype=np.float32)
+        )
+        valid_tensor = torch.from_numpy(
+            valid_array[None, ...].copy()
+        )
+
         return {
             "image": image_tensor,
             "mask": mask_tensor,
+            "valid_mask": valid_tensor,
             "image_id": sample["image_id"],
             "metadata": metadata,
         }

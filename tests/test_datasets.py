@@ -115,3 +115,14 @@ def test_original_metadata(dataset):
     assert metadata["scale_x"] == 1.0
     assert metadata["scale_y"] == 1.0
     assert metadata["padding"] == (0, 0, 0, 0)
+
+def test_valid_mask_output():
+    ds = RetinalDataset("ddr", "train", mode="coarse")
+    sample = ds[0]
+
+    valid = sample["valid_mask"]
+
+    assert valid.shape == (1, 1024, 1024)
+    assert valid.dtype == torch.float32
+    assert torch.all((valid == 0) | (valid == 1))
+    assert valid.sum() > 0

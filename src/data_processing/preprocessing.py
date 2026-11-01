@@ -16,7 +16,7 @@ def resize_and_pad(
         target_size: (height, width).
 
     Returns:
-        processed_image, processed_mask, metadata
+        processed_image, processed_mask, valid_mask, metadata
 
     Metadata includes dimensions and padding needed to reverse
     the coordinate transformation.
@@ -56,6 +56,14 @@ def resize_and_pad(
 
     padding = (pad_left, pad_top, pad_right, pad_bottom)
 
+    # 1 = real image region, 0 = padding
+    valid_mask = Image.new("L", (new_w, new_h), 1)
+    valid_mask = ImageOps.expand(
+        valid_mask,
+        border=padding,
+        fill=0,
+    )
+
     image = ImageOps.expand(image, border=padding, fill=0)
     mask = ImageOps.expand(mask, border=padding, fill=0)
 
@@ -66,5 +74,5 @@ def resize_and_pad(
         "scale_y": new_h / original_h,
         "padding": (pad_top, pad_left, pad_bottom, pad_right),
     }
-
-    return image, mask, metadata
+    
+    return image, mask, valid_mask, metadata
