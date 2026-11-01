@@ -1,0 +1,129 @@
+"""Original-resolution patch extraction and training sampling."""
+
+import random
+import torch
+
+
+def _positions(length: int, size: int, stride: int) -> list[int]:
+    """Generate positions that also cover the final image edge."""
+    if length < size:
+        raise ValueError("Image is smaller than the patch size")
+
+    positions = list(range(0, length - size + 1, stride))
+
+    last = length - size
+    if positions[-1] != last:
+        positions.append(last)
+
+    return positions
+
+
+def generate_patch_coordinates(
+    image_size: tuple[int, int],
+    patch_size: int = 256,
+    stride: int = 128,
+) -> list[tuple[int, int]]:
+    """Generate (x, y) top-left coordinates covering an image.
+
+    image_size follows (height, width).
+    Coordinates follow (x, y), meaning (column, row).
+    """
+    height, width = image_size
+
+    if patch_size <= 0 or stride <= 0:
+        raise ValueError("patch_size and stride must be positive")
+
+    if stride > patch_size:
+        raise ValueError(
+            "stride must not exceed patch_size for full coverage"
+        )
+
+    xs = _positions(width, patch_size, stride)
+    ys = _positions(height, patch_size, stride)
+
+    return [(x, y) for y in ys for x in xs]
+
+
+def extract_patch(
+    tensor: torch.Tensor,
+    coordinate: tuple[int, int],
+    patch_size: int = 256,
+) -> torch.Tensor:
+    """Extract a [C, P, P] patch from a [C, H, W] tensor."""
+    if tensor.ndim != 3:
+        raise ValueError("Expected tensor shape [C, H, W]")
+
+    if patch_size <= 0:
+        raise ValueError("patch_size must be positive")
+
+    x, y = coordinate
+    _, height, width = tensor.shape
+
+    if (
+        x < 0 or y < 0
+        or x + patch_size > width
+        or y + patch_size > height
+    ):
+        raise ValueError("Patch coordinates are outside the image")
+
+    return tensor[:, y:y + patch_size, x:x + patch_size]
+
+
+def sample_training_coordinates(
+    mask: torch.Tensor,
+    coordinates: list[tuple[int, int]],
+    num_patches: int,
+    positive_fraction: float = 0.5,
+    patch_size: int = 256,
+    seed: int = 42,
+) -> list[tuple[int, int]]:
+    """Sample patches from a fixed grid using ground-truth masks.
+
+    A positive patch contains at least one annotated MA pixel.
+    Ground truth is allowed for training sampling, NOT inference.
+    """
+    if mask.ndim != 3 or mask.shape[0] != 1:
+        raise ValueError("Expected mask shape [1, H, W]")
+
+    if num_patches < 0:
+        raise ValueError("num_patches must be nonnegative")
+
+    if not 0 <= positive_fraction <= 1:
+        raise ValueError("positive_fraction must be between 0 and 1")
+
+    if len(set(coordinates)) != len(coordinates):
+        raise ValueError("Coordinates must be unique")
+
+    positive = []
+    negative = []
+
+    for coordinate in coordinates:
+        patch = extract_patch(mask, coordinate, patch_size)
+        if torch.any(patch > 0).item():
+            positive.append(coordinate)
+        else:
+            negative.append(coordinate)
+
+    rng = random.Random(seed)
+    rng.shuffle(positive)
+    rng.shuffle(negative)
+
+    count = min(num_patches, len(coordinates))
+    target_positive = round(count * positive_fraction)
+
+    num_positive = min(target_positive, len(positive))
+    num_negative = min(count - num_positive, len(negative))
+
+    selected = positive[:num_positive] + negative[:num_negative]
+
+    # Fill any remaining slots from unused candidates.
+    if len(selected) < count:
+        chosen = set(selected)
+        remaining = [
+            c for c in positive + negative
+            if c not in chosen
+        ]
+        selected.extend(remaining[:count - len(selected)])
+
+    rng.shuffle(selected)
+    return selected

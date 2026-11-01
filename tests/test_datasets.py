@@ -1,10 +1,13 @@
 """Tests for the retinal image dataset loader."""
 
+import csv
+import numpy as np
+from PIL import Image
 import pytest
 import torch
 from torch.utils.data import DataLoader
 
-from src.data_processing.datasets import RetinalDataset
+from src.data_processing.datasets import RetinalDataset, PatchDataset
 
 
 @pytest.mark.parametrize(
@@ -126,3 +129,115 @@ def test_valid_mask_output():
     assert valid.dtype == torch.float32
     assert torch.all((valid == 0) | (valid == 1))
     assert valid.sum() > 0
+
+@pytest.fixture
+def tiny_patch_dataset(tmp_path):
+    """Create a small artificial dataset with two retinal images."""
+    image_dir = tmp_path / "data/raw/ddr/images/train"
+    mask_dir = tmp_path / "data/raw/ddr/masks/train/microaneurysms"
+    split_dir = tmp_path / "data/splits/ddr"
+
+    image_dir.mkdir(parents=True)
+    mask_dir.mkdir(parents=True)
+    split_dir.mkdir(parents=True)
+
+    rows = []
+
+    for index in range(2):
+        name = f"sample_{index}"
+
+        image = Image.new("RGB", (64, 64), (120, 80, 60))
+        image_path = image_dir / f"{name}.jpg"
+        image.save(image_path)
+
+        mask = np.zeros((64, 64), dtype=np.uint8)
+
+        # The first image has an annotation.
+        # The second image is completely negative.
+        if index == 0:
+            mask[5:10, 5:10] = 255
+
+        mask_path = mask_dir / f"{name}.tif"
+        Image.fromarray(mask).save(mask_path)
+
+        rows.append({
+            "image_id": name,
+            "image_path": image_path.relative_to(tmp_path).as_posix(),
+            "mask_path": mask_path.relative_to(tmp_path).as_posix(),
+        })
+
+    with (split_dir / "train.csv").open(
+        "w", newline="", encoding="utf-8"
+    ) as f:
+        writer = csv.DictWriter(
+            f, fieldnames=["image_id", "image_path", "mask_path"]
+        )
+        writer.writeheader()
+        writer.writerows(rows)
+
+    return tmp_path
+
+
+def test_patch_dataset_grid(tiny_patch_dataset):
+    ds = PatchDataset(
+        dataset="ddr",
+        split="train",
+        sampling="grid",
+        patch_size=32,
+        stride=32,
+        root=tiny_patch_dataset,
+    )
+
+    # Four patches per image, two images.
+    assert len(ds) == 8
+
+    sample = ds[0]
+    assert sample["image"].shape == (3, 32, 32)
+    assert sample["mask"].shape == (1, 32, 32)
+    assert sample["coordinate"].shape == (2,)
+
+
+def test_patch_dataset_balanced(tiny_patch_dataset):
+    ds = PatchDataset(
+        dataset="ddr",
+        split="train",
+        sampling="balanced",
+        patch_size=32,
+        stride=32,
+        patches_per_image=2,
+        positive_fraction=0.5,
+        root=tiny_patch_dataset,
+    )
+
+    assert len(ds) == 4
+
+    positives = sum(
+        ds[i]["mask"].sum().item() > 0
+        for i in range(len(ds))
+    )
+
+    assert positives >= 1
+
+
+def test_patch_dataset_dataloader(tiny_patch_dataset):
+    ds = PatchDataset(
+        dataset="ddr",
+        split="train",
+        sampling="grid",
+        patch_size=32,
+        stride=32,
+        root=tiny_patch_dataset,
+    )
+
+    loader = DataLoader(
+        ds,
+        batch_size=2,
+        shuffle=False,
+        num_workers=0,
+    )
+
+    batch = next(iter(loader))
+
+    assert batch["image"].shape == (2, 3, 32, 32)
+    assert batch["mask"].shape == (2, 1, 32, 32)
+    assert batch["coordinate"].shape == (2, 2)
