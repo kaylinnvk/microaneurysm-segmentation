@@ -1,7 +1,11 @@
-dataset:
-  name: ddr
-  root: data/raw/ddr
-  splits: data/splits/ddr
+datasets:
+  ddr:
+    root: data/raw/ddr
+    splits: data/splits/ddr
+
+  idrid:
+    root: data/raw/idrid
+    splits: data/splits/idrid
 
 preprocessing:
   image_size: [1024, 1024]
