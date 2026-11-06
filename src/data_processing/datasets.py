@@ -9,6 +9,7 @@ from PIL import Image
 from torch.utils.data import Dataset
 
 from src.data_processing.preprocessing import resize_and_pad
+from src.data_processing.augmentation import get_augmentation
 from src.data_processing.patches import (
     generate_patch_coordinates,
     sample_training_coordinates,
@@ -33,6 +34,7 @@ class RetinalDataset(Dataset):
         mode: str = "coarse",
         image_size: tuple[int, int] = (1024, 1024),
         root: str | Path = PROJECT_ROOT,
+        transform=None,
     ):
         if dataset not in DATASET_SPLITS:
             raise ValueError(f"Unknown dataset: {dataset}")
@@ -51,11 +53,29 @@ class RetinalDataset(Dataset):
                 "image_size must contain two positive integers"
             )
 
+        if transform is not None and (
+            dataset != "ddr" or split != "train"
+        ):
+            raise ValueError(
+                "Random augmentation is only allowed on DDR training data"
+            )
+
         self.dataset = dataset
         self.split = split
         self.mode = mode
         self.image_size = image_size
         self.root = Path(root)
+        self.transform = transform
+
+        # A caller may pass a plain ``A.Compose`` without declaring the
+        # validity map as an additional mask target.  Register it here so
+        # every geometric operation applied to the image and lesion mask is
+        # also applied to padded-region validity.  ``add_targets`` is the
+        # Albumentations API; custom transform callables remain supported.
+        if self.transform is not None and hasattr(
+            self.transform, "add_targets"
+        ):
+            self.transform.add_targets({"valid_mask": "mask"})
 
         manifest = (
             self.root / "data" / "splits" / dataset / f"{split}.csv"
@@ -120,6 +140,27 @@ class RetinalDataset(Dataset):
                 "padding": (0, 0, 0, 0),
             }
 
+        # Apply augmentation (training only)
+        if self.transform is not None:
+            image_array = np.asarray(image)
+            mask_array = np.asarray(mask)
+            valid_array = np.asarray(valid_mask)
+
+            augmented = self.transform(
+                image=image_array,
+                mask=mask_array,
+                valid_mask=valid_array,
+            )
+
+            image = Image.fromarray(augmented["image"])
+            # Albumentations returns each target under its own key.  Indexing
+            # ``mask`` here would select rows from a 2-D mask, collapsing it
+            # to one dimension and discarding the lesion annotations.
+            mask = Image.fromarray(augmented["mask"])
+            valid_mask = Image.fromarray(augmented["valid_mask"])
+
+            metadata["spatially_augmented"] = True
+
         # Image: [H, W, 3] -> [3, H, W]
         image_array = (
             np.asarray(image, dtype=np.float32) / 255.0
@@ -170,6 +211,7 @@ class PatchDataset(Dataset):
         positive_fraction: float = 0.5,
         seed: int = 42,
         root: str | Path = PROJECT_ROOT,
+        transform=None,
     ):
         if dataset not in DATASET_SPLITS:
             raise ValueError(f"Unknown dataset: {dataset}")
@@ -196,9 +238,17 @@ class PatchDataset(Dataset):
                 "positive_fraction must be between 0 and 1"
             )
 
+        if transform is not None and (
+            dataset != "ddr"
+            or split != "train"
+            or sampling != "balanced"
+        ):
+            raise ValueError("Random patch augmentation is only allowed for DDR balanced training")
+
         self.root = Path(root)
         self.patch_size = patch_size
         self.sampling = sampling
+        self.transform = transform
 
         manifest = (
             self.root / "data" / "splits" /
@@ -298,6 +348,16 @@ class PatchDataset(Dataset):
 
         with Image.open(entry["mask_path"]) as mask:
             mask_patch = mask.crop(box)
+
+        # Apply augmentation to the extracted path
+        if self.transform is not None:
+            augmented = self.transform(
+                image=np.asarray(image_patch),
+                mask=np.asarray(mask_patch),
+            )
+
+            image_patch = Image.fromarray(augmented["image"])
+            mask_patch = Image.fromarray(augmented["mask"])
 
         # Image: RGB [H, W, 3] -> [3, H, W].
         image_array = (
