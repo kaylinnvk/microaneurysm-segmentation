@@ -2,7 +2,7 @@
 
 import random
 import torch
-
+import numpy as np
 
 def _positions(length: int, size: int, stride: int) -> list[int]:
     """Generate positions that also cover the final image edge."""
@@ -17,6 +17,59 @@ def _positions(length: int, size: int, stride: int) -> list[int]:
 
     return positions
 
+def filter_fov_coordinates(
+    image: np.ndarray,
+    coordinates: list[tuple[int, int]],
+    patch_size: int,
+    min_coverage: float = 0.05,
+    intensity_threshold: int = 13,
+) -> list[tuple[int, int]]:
+    """
+    Keep patches containing sufficient retinal tissue.
+
+    image: RGB uint8 array, shape (H, W, 3)
+    coordinates: top-left(x, y) locations
+    """
+    if not 0 <= min_coverage <= 1:
+        raise ValueError("min_coverage must be in [0, 1]")
+
+    if not 0 <= intensity_threshold <= 255:
+        raise ValueError("Invalid intensity threshold")
+
+    if image.ndim != 3 or image.shape[2] != 3:
+        raise ValueError("Expected an RGB image")
+
+    # Binary FOV estimate using only RGB values
+    fov = (image.max(axis=2) > intensity_threshold)
+
+    # Summed-area table, with zero-padded top/left
+    integral = np.pad(fov.astype(np.int64), ((1, 0), (1, 0))).cumsum(axis=0).cumsum(axis=1)
+
+    height, width = fov.shape
+    filtered = []
+
+    for x, y in coordinates:
+        x2 = min(x + patch_size, width)
+        y2 = min(y + patch_size, height)
+
+        if x < 0 or y < 0 or x2 <= x or y2 <= y:
+            raise ValueError("Invalid patch coordinate")
+
+        # Count retinal pixels in the patch
+        retinal_pixels = (
+            integral[y2, x2]
+            - integral[y, x2]
+            - integral[y2, x]
+            + integral[y, x]
+        )
+
+        # Fraction of the full patch footprint
+        coverage = retinal_pixels / (patch_size ** 2)
+
+        if coverage >= min_coverage:
+            filtered.append((x, y))
+
+    return filtered
 
 def generate_patch_coordinates(
     image_size: tuple[int, int],

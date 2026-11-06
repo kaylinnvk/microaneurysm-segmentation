@@ -9,10 +9,10 @@ from PIL import Image
 from torch.utils.data import Dataset
 
 from src.data_processing.preprocessing import resize_and_pad
-from src.data_processing.augmentation import get_augmentation
 from src.data_processing.patches import (
     generate_patch_coordinates,
     sample_training_coordinates,
+    filter_fov_coordinates,
 )
 
 
@@ -209,6 +209,7 @@ class PatchDataset(Dataset):
         sampling: str = "balanced",
         patches_per_image: int = 32,
         positive_fraction: float = 0.5,
+        min_retina_coverage: float = 0.0,
         seed: int = 42,
         root: str | Path = PROJECT_ROOT,
         transform=None,
@@ -238,6 +239,9 @@ class PatchDataset(Dataset):
                 "positive_fraction must be between 0 and 1"
             )
 
+        if not 0 <= min_retina_coverage <= 1:
+            raise ValueError("min_retina_coverage must be between 0 and 1")
+
         if transform is not None and (
             dataset != "ddr"
             or split != "train"
@@ -248,6 +252,7 @@ class PatchDataset(Dataset):
         self.root = Path(root)
         self.patch_size = patch_size
         self.sampling = sampling
+        self.min_retina_coverage = min_retina_coverage
         self.transform = transform
 
         manifest = (
@@ -265,7 +270,7 @@ class PatchDataset(Dataset):
             samples = list(reader)
 
         if not samples:
-            raise ValueError(f"N images found in {manifest}")
+            raise ValueError(f"No images found in {manifest}")
 
         # Each entry represents ONE patch, not an entire image.
         self.patches = []
@@ -298,9 +303,22 @@ class PatchDataset(Dataset):
                     stride=stride,
                 )
 
-                if sampling == "balanced":
-                    # Read one mask at a time to determine
-                    # which candidate patches contain MA pixels.
+                # Filter candidate coordinates before training sampling.
+                # The FOV estimate uses only image pixels, never MA labels.
+                # Applies to both grid and balanced modes.
+                if self.min_retina_coverage > 0:
+                    with Image.open(image_path) as img:
+                        rgb_array = np.asarray(img.convert("RGB"))
+
+                    coordinates = filter_fov_coordinates(
+                        image=rgb_array,
+                        coordinates=coordinates,
+                        patch_size=patch_size,
+                        min_coverage=self.min_retina_coverage,
+                    )
+
+                # Ground-truth-aware sampling is used only for training.
+                if sampling == "balanced" and coordinates:
                     mask_array = (
                         np.asarray(mask) > 0
                     ).astype(np.float32)
@@ -327,6 +345,12 @@ class PatchDataset(Dataset):
                     "y": y,
                 })
 
+        if not self.patches:
+            raise ValueError(
+                "No patches available after sampling/FOV filtering. "
+                "Try lowering min_retina_coverage."
+            )
+
     def __len__(self):
         return len(self.patches)
 
@@ -349,7 +373,7 @@ class PatchDataset(Dataset):
         with Image.open(entry["mask_path"]) as mask:
             mask_patch = mask.crop(box)
 
-        # Apply augmentation to the extracted path
+        # Apply augmentation to the extracted patch
         if self.transform is not None:
             augmented = self.transform(
                 image=np.asarray(image_patch),
