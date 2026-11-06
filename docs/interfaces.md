@@ -37,10 +37,18 @@ flowchart TD
 
 ## Data and preprocessing
 
-- `src/data_processing/datasets.py`: `RetinalDataset(dataset, split, mode, image_size)` and `PatchDataset(dataset, split, sampling, patch_size, stride, ...)`.
+- `src/data_processing/datasets.py`: `RetinalDataset(dataset, split, mode, image_size, transform=None)` and `PatchDataset(dataset, split, sampling, patch_size, stride, min_retina_coverage=0.0, transform=None, cache=True, patch_cache=False, ...)`.
 - `src/data_processing/preprocessing.py`: `resize_and_pad(image, mask, target_size)` → `(image, mask, valid_mask, metadata)`.
 - `metadata` fields: `original_size`, `resized_size`, `scale_x`, `scale_y`, `padding=(top,left,bottom,right)`.
-- `src/data_processing/patches.py`: `generate_patch_coordinates((H,W), patch_size, stride)`, `extract_patch(tensor,(x,y),patch_size)`, `sample_training_coordinates(...)`.
+- `src/data_processing/patches.py`: `generate_patch_coordinates((H,W), patch_size, stride)`, `filter_fov_coordinates(image, coordinates, patch_size, min_coverage)`, `extract_patch(tensor,(x,y),patch_size)`, `sample_training_coordinates(...)`.
+
+`min_retina_coverage` filters RGB-derived FOV candidates before balanced
+sampling. The coordinate cache (`cache=True`) stores those eligible candidates;
+the patch cache (`patch_cache=True`) stores unaugmented cropped image/mask
+arrays. They are independent local caches under `data/cache/`. Both caches
+invalidate on relevant source-file changes and recover from malformed entries.
+Augmentation is DDR-training-only; spatially augmented coarse metadata cannot
+be passed to `restore_probability_map`.
 
 ## Coordinate mapping and merging
 

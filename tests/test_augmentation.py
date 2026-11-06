@@ -45,17 +45,12 @@ def tiny_dataset(tmp_path):
         "image_path": image_path.relative_to(tmp_path).as_posix(),
         "mask_path": mask_path.relative_to(tmp_path).as_posix(),
     }
-    for dataset, splits in (("ddr", ("train", "valid", "test")),
-                            ("idrid", ("train", "test"))):
-        split_dir = tmp_path / "data/splits" / dataset
-        split_dir.mkdir(parents=True)
-        for split in splits:
-            with (split_dir / f"{split}.csv").open(
-                "w", newline="", encoding="utf-8"
-            ) as f:
-                writer = csv.DictWriter(f, fieldnames=row.keys())
-                writer.writeheader()
-                writer.writerow(row)
+    split_dir = tmp_path / "data/splits/ddr"
+    split_dir.mkdir(parents=True)
+    with (split_dir / "train.csv").open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=row.keys())
+        writer.writeheader()
+        writer.writerow(row)
     return tmp_path
 
 

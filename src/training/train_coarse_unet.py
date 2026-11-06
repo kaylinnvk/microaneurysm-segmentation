@@ -4,18 +4,26 @@ Run from repository root:
     python -m src.training.train_coarse_unet
 """
 
+import argparse
+
 from torch.utils.data import DataLoader
 
+from src.data_processing.augmentation import get_augmentation
 from src.data_processing.datasets import RetinalDataset
 
 
-def main():
+def main(augmentation: str = "none"):
+    transform = None if augmentation == "none" else get_augmentation(
+        "train", geometric=True, photometric=augmentation == "all"
+    )
+    print(f"Training augmentation: {augmentation}")
     # 1. Prepare training data
     train_dataset = RetinalDataset(
         dataset="ddr",
         split="train",
         mode="coarse",
         image_size=(1024, 1024),
+        transform=transform,
     )
 
     train_loader = DataLoader(
@@ -53,4 +61,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--augmentation", choices=("none", "geometric", "all"), default="none"
+    )
+    main(**vars(parser.parse_args()))

@@ -21,8 +21,8 @@ def get_augmentation(
     if photometric:
         transforms.append(
             A.RandomBrightnessContrast(
-                brightness_range=0.10,
-                contrast_range=0.10,
+                brightness_range=(-0.10, 0.10),
+                contrast_range=(-0.10, 0.10),
                 p=0.4,
             )
         )

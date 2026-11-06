@@ -1,6 +1,8 @@
 """PyTorch dataset loader for DDR and IDRiD microaneurysm segmentation."""
 
 import csv
+import hashlib
+from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
@@ -8,12 +10,18 @@ import torch
 from PIL import Image
 from torch.utils.data import Dataset
 
-from src.data_processing.preprocessing import resize_and_pad
+from src.data_processing.cache import (
+    load_cache,
+    make_cache_key,
+    save_cache,
+)
 from src.data_processing.patches import (
+    filter_fov_coordinates,
     generate_patch_coordinates,
     sample_training_coordinates,
-    filter_fov_coordinates,
 )
+from src.data_processing.preprocessing import resize_and_pad
+from src.data_processing.patch_cache import PatchDiskCache
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -22,6 +30,77 @@ DATASET_SPLITS = {
     "ddr": {"train", "valid", "test"},
     "idrid": {"train", "test"},
 }
+
+MANIFEST_COLUMNS = {"image_id", "image_path", "mask_path"}
+
+
+def _read_manifest(manifest: Path) -> list[dict[str, str]]:
+    """Read a manifest and enforce identifiers safe for coordinate caching."""
+    with manifest.open(newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        if not MANIFEST_COLUMNS.issubset(reader.fieldnames or []):
+            raise ValueError(f"Invalid manifest: {manifest}")
+        samples = list(reader)
+
+    if not samples:
+        raise ValueError(f"No samples found in {manifest}")
+
+    image_ids = [sample["image_id"] for sample in samples]
+    if any(not image_id for image_id in image_ids):
+        raise ValueError(f"Manifest contains an empty image_id: {manifest}")
+    if len(image_ids) != len(set(image_ids)):
+        raise ValueError(f"Manifest contains duplicate image_id values: {manifest}")
+    if any(not sample["mask_path"] for sample in samples):
+        raise ValueError(f"Manifest contains a missing mask path: {manifest}")
+    return samples
+
+
+def _validate_split_isolation(
+    root: Path, dataset: str, split: str, samples: list[dict[str, str]]
+) -> None:
+    """Reject sample identifiers or source images shared by existing splits."""
+    current_ids = {sample["image_id"] for sample in samples}
+    current_paths = {
+        (root / sample["image_path"]).resolve() for sample in samples
+    }
+    split_dir = root / "data" / "splits" / dataset
+    for other_split in DATASET_SPLITS[dataset] - {split}:
+        other_manifest = split_dir / f"{other_split}.csv"
+        if not other_manifest.is_file():
+            continue
+        other_samples = _read_manifest(other_manifest)
+        if current_ids & {sample["image_id"] for sample in other_samples}:
+            raise ValueError(f"Dataset split leakage between {split} and {other_split}")
+        other_paths = {
+            (root / sample["image_path"]).resolve() for sample in other_samples
+        }
+        if current_paths & other_paths:
+            raise ValueError(f"Dataset split leakage between {split} and {other_split}")
+
+
+def _valid_cached_coordinates(
+    coordinates: object,
+    grids: dict[str, set[tuple[int, int]]],
+) -> bool:
+    """Verify cache entries are complete, unique, integer grid coordinates."""
+    if not isinstance(coordinates, dict) or set(coordinates) != set(grids):
+        return False
+    for image_id, allowed in grids.items():
+        entries = coordinates[image_id]
+        if not isinstance(entries, list):
+            return False
+        parsed = []
+        for entry in entries:
+            if (
+                not isinstance(entry, list)
+                or len(entry) != 2
+                or any(type(value) is not int for value in entry)
+            ):
+                return False
+            parsed.append(tuple(entry))
+        if len(parsed) != len(set(parsed)) or not set(parsed).issubset(allowed):
+            return False
+    return True
 
 
 class RetinalDataset(Dataset):
@@ -81,25 +160,8 @@ class RetinalDataset(Dataset):
             self.root / "data" / "splits" / dataset / f"{split}.csv"
         )
 
-        with manifest.open(newline="", encoding="utf-8") as f:
-            reader = csv.DictReader(f)
-            required = {"image_id", "image_path", "mask_path"}
-
-            if not required.issubset(reader.fieldnames or []):
-                raise ValueError(
-                    f"Missing required columns in {manifest}"
-                )
-
-            self.samples = list(reader)
-
-        if not self.samples:
-            raise ValueError(f"No samples found in {manifest}")
-
-        for sample in self.samples:
-            if not sample["mask_path"]:
-                raise ValueError(
-                    f"Missing mask for {sample['image_id']}"
-                )
+        self.samples = _read_manifest(manifest)
+        _validate_split_isolation(self.root, dataset, split, self.samples)
 
     def __len__(self):
         return len(self.samples)
@@ -213,6 +275,8 @@ class PatchDataset(Dataset):
         seed: int = 42,
         root: str | Path = PROJECT_ROOT,
         transform=None,
+        cache: bool = True,
+        patch_cache: bool = False,
     ):
         if dataset not in DATASET_SPLITS:
             raise ValueError(f"Unknown dataset: {dataset}")
@@ -254,95 +318,120 @@ class PatchDataset(Dataset):
         self.sampling = sampling
         self.min_retina_coverage = min_retina_coverage
         self.transform = transform
+        self.cache = cache
+        self.patch_cache_enabled = patch_cache
+        self.patch_disk_cache = (
+            PatchDiskCache(
+                self.root / "data" / "cache" / "patch_data"
+            )
+            if patch_cache
+            else None
+        )
 
         manifest = (
             self.root / "data" / "splits" /
             dataset / f"{split}.csv"
         )
 
-        with manifest.open(newline="", encoding="utf-8") as f:
-            reader = csv.DictReader(f)
+        samples = _read_manifest(manifest)
+        _validate_split_isolation(self.root, dataset, split, samples)
+        use_cache = self.cache and self.min_retina_coverage > 0
 
-            required = {"image_id", "image_path", "mask_path"}
-            if not required.issubset(reader.fieldnames or []):
-                raise ValueError(f"Invalid manifest: {manifest}")
-
-            samples = list(reader)
-
-        if not samples:
-            raise ValueError(f"No images found in {manifest}")
-
-        # Each entry represents ONE patch, not an entire image.
-        self.patches = []
-
-        for image_index, sample in enumerate(samples):
+        image_info = []
+        grids = {}
+        for sample in samples:
             image_path = self.root / sample["image_path"]
             mask_path = self.root / sample["mask_path"]
-
-            if not sample["mask_path"]:
-                raise ValueError(
-                    f"Missing mask: {sample['image_id']}"
-                )
-
             with Image.open(image_path) as image:
-                image_size = image.size  # (width, height)
-
+                image_size = image.size
             with Image.open(mask_path) as mask:
-                mask_size = mask.size
-
-                if image_size != mask_size:
+                if image_size != mask.size:
                     raise ValueError(
                         f"Image-mask mismatch: {sample['image_id']}"
                     )
+            height, width = image_size[1], image_size[0]
+            grid = generate_patch_coordinates(
+                image_size=(height, width), patch_size=patch_size, stride=stride
+            )
+            grids[sample["image_id"]] = set(grid)
+            image_info.append((sample, image_path, mask_path, grid))
 
-                height, width = image_size[1], image_size[0]
+        parameters = None
+        cache_path = None
+        cached_coordinates = None
+        if use_cache:
+            image_fingerprints = []
+            for _, image_path, _, _ in image_info:
+                stat = image_path.resolve().stat()
+                image_fingerprints.append({
+                    "path": str(image_path.resolve()),
+                    "size": stat.st_size,
+                    "mtime_ns": stat.st_mtime_ns,
+                })
+            parameters = {
+                "dataset": dataset,
+                "split": split,
+                "manifest_hash": hashlib.sha256(manifest.read_bytes()).hexdigest(),
+                "image_fingerprints": image_fingerprints,
+                "patch_size": patch_size,
+                "stride": stride,
+                "min_retina_coverage": min_retina_coverage,
+                "intensity_threshold": 13,
+                "fov_algorithm_version": 1,
+            }
+            cache_key = make_cache_key(parameters)
+            cache_path = (
+                self.root / "data" / "cache" / "patch_indices"
+                / f"{dataset}_{split}_{cache_key}.json"
+            )
+            payload = load_cache(cache_path, parameters, return_payload=True)
+            if payload is not None and _valid_cached_coordinates(
+                payload["coordinates"], grids
+            ):
+                cached_coordinates = payload["coordinates"]
+                print(f"FOV cache hit: {cache_path.name}")
+            else:
+                print("FOV cache miss: computing coordinates")
 
-                coordinates = generate_patch_coordinates(
-                    image_size=(height, width),
-                    patch_size=patch_size,
-                    stride=stride,
-                )
-
-                # Filter candidate coordinates before training sampling.
-                # The FOV estimate uses only image pixels, never MA labels.
-                # Applies to both grid and balanced modes.
+        if cached_coordinates is None:
+            eligible_coordinates = {}
+            for sample, image_path, _, grid in image_info:
+                coordinates = grid
                 if self.min_retina_coverage > 0:
-                    with Image.open(image_path) as img:
-                        rgb_array = np.asarray(img.convert("RGB"))
-
+                    with Image.open(image_path) as image:
+                        rgb_array = np.asarray(image.convert("RGB"))
                     coordinates = filter_fov_coordinates(
-                        image=rgb_array,
-                        coordinates=coordinates,
-                        patch_size=patch_size,
-                        min_coverage=self.min_retina_coverage,
+                        rgb_array, coordinates, patch_size, self.min_retina_coverage
                     )
+                eligible_coordinates[sample["image_id"]] = coordinates
+            if use_cache and cache_path is not None and parameters is not None:
+                serialized = {
+                    image_id: [[x, y] for x, y in coordinates]
+                    for image_id, coordinates in eligible_coordinates.items()
+                }
+                save_cache(cache_path, serialized, parameters)
+                print(f"FOV cache saved: {cache_path.name}")
+        else:
+            eligible_coordinates = {
+                image_id: [tuple(xy) for xy in coordinates]
+                for image_id, coordinates in cached_coordinates.items()
+            }
 
-                # Ground-truth-aware sampling is used only for training.
-                if sampling == "balanced" and coordinates:
-                    mask_array = (
-                        np.asarray(mask) > 0
-                    ).astype(np.float32)
-
-                    mask_tensor = torch.from_numpy(
-                        mask_array[None, ...]
-                    )
-
-                    coordinates = sample_training_coordinates(
-                        mask=mask_tensor,
-                        coordinates=coordinates,
-                        num_patches=patches_per_image,
-                        positive_fraction=positive_fraction,
-                        patch_size=patch_size,
-                        seed=seed + image_index,
-                    )
-
+        self.patches = []
+        for image_index, (sample, image_path, mask_path, _) in enumerate(image_info):
+            coordinates = eligible_coordinates[sample["image_id"]]
+            if sampling == "balanced":
+                with Image.open(mask_path) as mask:
+                    mask_array = (np.asarray(mask.copy()) > 0).astype(np.float32)
+                coordinates = sample_training_coordinates(
+                    torch.from_numpy(mask_array[None, ...]), coordinates,
+                    patches_per_image, positive_fraction, patch_size,
+                    seed + image_index,
+                )
             for x, y in coordinates:
                 self.patches.append({
-                    "image_id": sample["image_id"],
-                    "image_path": image_path,
-                    "mask_path": mask_path,
-                    "x": x,
-                    "y": y,
+                    "image_id": sample["image_id"], "image_path": image_path,
+                    "mask_path": mask_path, "x": x, "y": y,
                 })
 
         if not self.patches:
@@ -353,6 +442,59 @@ class PatchDataset(Dataset):
 
     def __len__(self):
         return len(self.patches)
+    
+    def _load_raw_patch(self, patch):
+        """Load an unaugmented RGB patch and binary MA mask."""
+        image_path = patch["image_path"]
+        mask_path = patch["mask_path"]
+
+        x = int(patch["x"])
+        y = int(patch["y"])
+        size = self.patch_size
+
+        cache_path = None
+
+        if self.patch_disk_cache is not None:
+            cache_path = self.patch_disk_cache.path_for(
+                image_path,
+                mask_path,
+                x,
+                y,
+                size,
+            )
+
+            cached = self.patch_disk_cache.load(cache_path)
+
+            if cached is not None:
+                return cached
+
+        # Cache miss or caching disabled.
+        box = (x, y, x + size, y + size)
+
+        with Image.open(image_path) as img:
+            image_patch = np.asarray(
+                img.convert("RGB").crop(box)
+            )
+
+        with Image.open(mask_path) as img:
+            mask_patch = np.asarray(img.crop(box))
+
+        if mask_patch.ndim == 3:
+            mask_patch = mask_patch[..., 0]
+
+        # Store the binary mask, before augmentation.
+        mask_patch = (mask_patch > 0).astype(np.uint8)
+        image_patch = np.ascontiguousarray(image_patch)
+
+        if cache_path is not None:
+            self.patch_disk_cache.save(
+                cache_path,
+                image_patch,
+                mask_patch,
+            )
+
+        return image_patch, mask_patch
+
 
     def __getitem__(self, index):
         entry = self.patches[index]
@@ -365,13 +507,9 @@ class PatchDataset(Dataset):
             y + self.patch_size,
         )
 
-        # Crop directly from the original files.
-        # This avoids storing full-resolution tensors in RAM.
-        with Image.open(entry["image_path"]) as image:
-            image_patch = image.crop(box).convert("RGB")
-
-        with Image.open(entry["mask_path"]) as mask:
-            mask_patch = mask.crop(box)
+        # Load the unaugmented patch
+        # Use disk cache when enabled, otherwise original files
+        image_patch, mask_patch = self._load_raw_patch(entry)
 
         # Apply augmentation to the extracted patch
         if self.transform is not None:
@@ -406,3 +544,75 @@ class PatchDataset(Dataset):
             "image_id": entry["image_id"],
             "coordinate": torch.tensor([x, y], dtype=torch.long),
         }
+
+    def prepare_patch_cache(self):
+        """Pre-extract patches while decoding each source image once."""
+        if self.patch_disk_cache is None:
+            raise RuntimeError(
+                "Initialize PatchDataset with patch_cache=True."
+            )
+
+        grouped = defaultdict(list)
+
+        for patch in self.patches:
+            key = (
+                str(patch["image_path"]),
+                str(patch["mask_path"]),
+            )
+            grouped[key].append(patch)
+
+        written = 0
+        existing = 0
+
+        for (image_path, mask_path), patches in grouped.items():
+            missing = []
+
+            for patch in patches:
+                path = self.patch_disk_cache.path_for(
+                    image_path,
+                    mask_path,
+                    patch["x"],
+                    patch["y"],
+                    self.patch_size,
+                )
+
+                if self.patch_disk_cache.load(path) is None:
+                    missing.append((patch, path))
+                else:
+                    existing += 1
+
+            if not missing:
+                continue
+
+            # Decode each image and mask only once.
+            with Image.open(image_path) as img:
+                image = img.convert("RGB")
+
+            with Image.open(mask_path) as img:
+                mask = img.copy()
+
+            for patch, path in missing:
+                x, y = int(patch["x"]), int(patch["y"])
+                size = self.patch_size
+                box = (x, y, x + size, y + size)
+
+                image_patch = np.asarray(image.crop(box))
+                mask_patch = np.asarray(mask.crop(box))
+
+                if mask_patch.ndim == 3:
+                    mask_patch = mask_patch[..., 0]
+
+                mask_patch = (
+                    mask_patch > 0
+                ).astype(np.uint8)
+
+                self.patch_disk_cache.save(
+                    path,
+                    np.ascontiguousarray(image_patch),
+                    mask_patch,
+                )
+
+                written += 1
+
+        print(f"Patch cache: {written} created, {existing} already present")
+

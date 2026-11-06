@@ -1,0 +1,2 @@
+# Keep research notebooks in Git without counting their JSON payloads as code.
+*.ipynb linguist-detectable=false

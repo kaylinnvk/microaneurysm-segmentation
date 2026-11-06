@@ -73,6 +73,10 @@ python -m pip install -e ".[dev]"
 
 Install PyTorch separately according to your computing platform.
 
+See [the data guide](docs/data.md) for dataset loading, training augmentation,
+FOV filtering, and local coordinate/patch caching. Interface conventions are
+documented in [docs/interfaces.md](docs/interfaces.md).
+
 ## Collaboration
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for branch workflows, file organization, and instructions for sharing trained models.

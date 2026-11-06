@@ -81,6 +81,11 @@ def restore_probability_map(
 
     Input must contain probabilities, not raw model logits.
     """
+    if metadata.get("spatially_augmented"):
+        raise ValueError(
+            "Cannot restore coordinates from spatially augmented metadata"
+        )
+
     if probability_map.ndim not in (2, 3):
         raise ValueError("Expected probability map [H,W] or [1,H,W]")
 

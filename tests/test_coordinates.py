@@ -4,9 +4,9 @@ import pytest
 import torch
 
 from src.data_processing.coordinates import (
-    original_to_coarse,
     coarse_to_original,
     original_box_to_coarse,
+    original_to_coarse,
     restore_probability_map,
 )
 
@@ -85,6 +85,12 @@ def test_invalid_prediction_shape(metadata):
 
     with pytest.raises(ValueError):
         restore_probability_map(probs, metadata)
+
+
+def test_augmented_metadata_cannot_restore_coordinates(metadata):
+    metadata["spatially_augmented"] = True
+    with pytest.raises(ValueError, match="spatially augmented"):
+        restore_probability_map(torch.zeros(1, 100, 100), metadata)
 
 
 def test_invalid_patch_coordinates(metadata):

@@ -79,6 +79,80 @@ patch = patch_ds[0]
 
 `PatchDataset(sampling="balanced")` uses **training annotations** to provide positive and negative patches; it is for patch U-Net training, **not** inference patch selection. `sampling="grid"` provides a fixed candidate grid for validation or inspection. Original images may have different sizes; ordinary DataLoader batching of full-size images generally needs batch size 1 or a custom collate function.
 
+## Training augmentation
+
+Both datasets accept an Albumentations-style `transform`. Augmentation is
+allowed only for DDR training data; validation, DDR test, and IDRiD evaluation
+remain deterministic. `RetinalDataset` applies geometric transforms jointly to
+the RGB image, MA mask, and padding `valid_mask`. `PatchDataset` crops the
+original-resolution patch first, then applies the same transform jointly to
+the patch image and MA mask. Masks are returned as binary tensors after every
+transform.
+
+```python
+from src.data_processing.augmentation import get_augmentation
+
+transform = get_augmentation("train", geometric=True, photometric=True)
+train_ds = PatchDataset("ddr", "train", sampling="balanced", transform=transform)
+```
+
+The training templates expose `--augmentation {none,geometric,all}`; `none`
+is the default. `geometric` enables flips/90-degree rotations, while `all`
+also enables brightness and contrast perturbations. Do not use spatially
+augmented `RetinalDataset` samples for coordinate restoration or inference:
+their metadata is marked `spatially_augmented=True` and restoration rejects it.
+
+## FOV filtering and coordinate cache
+
+`PatchDataset` can discard candidate patches containing too little retinal
+field of view (FOV):
+
+```python
+patch_ds = PatchDataset(
+    "ddr", "train", sampling="balanced",
+    patch_size=256, stride=128,
+    min_retina_coverage=0.05,
+    cache=True,
+)
+```
+
+FOV is estimated solely from the RGB image: a pixel is considered retinal when
+at least one channel exceeds intensity 13. An integral image measures the
+fraction of retinal pixels in each candidate patch. Filtering happens before
+balanced sampling, so MA annotations never influence FOV eligibility.
+`min_retina_coverage=0.0` is the default and disables filtering, preserving the
+original grid behavior. Treat 5% as a development setting: measure retained
+MA-positive patches and MA pixels on DDR train/validation before fixing a
+production value; never tune it on DDR test or IDRiD.
+
+When filtering is enabled, `cache=True` stores the eligible pre-sampling
+coordinates in `data/cache/patch_indices/`. Grid and balanced datasets reuse
+the same cache because the key intentionally excludes random seed, positive
+fraction, and patch count. It includes the manifest, source-image paths/sizes/
+mtimes, patch geometry, and FOV settings. Invalid, stale, malformed, or
+out-of-bounds entries are recomputed safely. Set `cache=False` to bypass this
+coordinate cache completely. Cache files are local artifacts and are ignored
+by Git.
+
+## Patch data cache
+
+`patch_cache=True` enables a separate disk cache of raw cropped RGB/mask
+patches under `data/cache/patch_data/`. It reduces repeated image decoding
+during training while preserving augmentation behavior: cache entries are
+unaugmented and each retrieval applies the current transform afterward.
+
+```python
+patch_ds = PatchDataset(
+    "ddr", "train", sampling="balanced", patch_cache=True
+)
+patch_ds.prepare_patch_cache()  # optional warm-up; groups crops by source image
+```
+
+Patch-cache keys include both source paths, their size and nanosecond mtime,
+the patch coordinate, and patch size. Corrupt entries are ignored and rebuilt.
+The patch data cache and FOV coordinate cache are independent; either may be
+enabled without the other.
+
 ## Mask encoding and leakage precautions
 
 - DDR raw MA masks have values 0/255; IDRiD raw MA masks have values 0/1. Dataset loaders return binary float32 masks using `mask > 0`.
