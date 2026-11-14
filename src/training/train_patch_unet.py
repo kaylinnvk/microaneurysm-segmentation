@@ -7,12 +7,73 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Subset
 
 from src.data_processing.datasets import PatchDataset, RetinalDataset
 from src.evaluation.full_image import evaluate_full_images
 from src.models.patch_unet import PatchUNet, WeightedBCEDiceLoss
 from src.training.checkpoints import load_checkpoint, save_checkpoint
+
+
+def _stratified_subset_indices(dataset, sample_count: int, seed: int) -> list[int]:
+    """Select a fixed, proportional, image-stratified subset without replacement."""
+    if sample_count <= 0:
+        raise ValueError("patch validation sample count must be positive")
+    entries = getattr(dataset, "patches", None)
+    if entries is None:
+        raise ValueError("validation dataset must expose patch image_id metadata")
+    if len(entries) != len(dataset):
+        raise ValueError("validation patch metadata length does not match dataset")
+    if sample_count >= len(entries):
+        return list(range(len(entries)))
+
+    groups: dict[str, list[int]] = {}
+    for index, entry in enumerate(entries):
+        image_id = entry.get("image_id")
+        if image_id is None:
+            raise ValueError("every validation patch must have an image_id")
+        groups.setdefault(image_id, []).append(index)
+
+    counts = [len(indices) for indices in groups.values()]
+    allocations = [0] * len(groups)
+    if sample_count >= len(groups):
+        allocations = [1] * len(groups)
+    remaining = sample_count - sum(allocations)
+
+    while remaining > 0:
+        capacities = [count - allocated for count, allocated in zip(counts, allocations)]
+        total_capacity = sum(capacities)
+        quotas = [remaining * capacity / total_capacity for capacity in capacities]
+        additions = [min(capacity, int(quota)) for capacity, quota in zip(capacities, quotas)]
+        for index, addition in enumerate(additions):
+            allocations[index] += addition
+        remaining -= sum(additions)
+        if remaining == 0:
+            break
+        fractional_order = sorted(
+            range(len(groups)),
+            key=lambda index: (-(quotas[index] - int(quotas[index])), index),
+        )
+        for index in fractional_order:
+            if remaining == 0:
+                break
+            if allocations[index] < counts[index]:
+                allocations[index] += 1
+                remaining -= 1
+
+    generator = torch.Generator().manual_seed(seed)
+    selected = []
+    for (_, indices), count in zip(groups.items(), allocations):
+        order = torch.randperm(len(indices), generator=generator)[:count].tolist()
+        selected.extend(indices[position] for position in order)
+    if len(selected) > 1:
+        order = torch.randperm(len(selected), generator=generator).tolist()
+        selected = [selected[position] for position in order]
+    return selected
+
+
+def _should_run_full_validation(epoch: int, epochs: int, interval: int) -> bool:
+    return epoch % interval == 0 or epoch == epochs
 
 
 def _epoch(model, loader, criterion, device, optimizer=None):
@@ -58,11 +119,19 @@ def train(config: dict) -> dict:
     valid_patches = PatchDataset(dataset="ddr", split="valid", sampling="grid",
                                  patch_size=config["patch_size"], stride=config["stride"],
                                  cache=True)
+    subset_indices = _stratified_subset_indices(
+        valid_patches, config["patch_validation_samples"], seed + 1
+    )
+    patch_valid_subset = Subset(valid_patches, subset_indices)
+    print(
+        f"Patch validation patches: {len(valid_patches)} original, "
+        f"{len(patch_valid_subset)} selected"
+    )
     valid_images = RetinalDataset("ddr", "valid", mode="original")
     generator = torch.Generator().manual_seed(seed)
     train_loader = DataLoader(train_ds, batch_size=config["batch_size"], shuffle=True,
                               num_workers=config["workers"], generator=generator)
-    valid_loader = DataLoader(valid_patches, batch_size=config["batch_size"], shuffle=False,
+    valid_loader = DataLoader(patch_valid_subset, batch_size=config["batch_size"], shuffle=False,
                               num_workers=config["workers"])
     output = Path(config["output_dir"])
     best_dice = float("-inf")
@@ -79,7 +148,9 @@ def train(config: dict) -> dict:
         valid_loss = _epoch(model, valid_loader, criterion, device)
         record = {"epoch": epoch, "train_loss": train_loss,
                   "patch_valid_loss": valid_loss}
-        validate_full = epoch % config["full_validation_every"] == 0 or epoch == config["epochs"]
+        validate_full = _should_run_full_validation(
+            epoch, config["epochs"], config["full_validation_every"]
+        )
         if validate_full:
             metrics = evaluate_full_images(model, valid_images, config["patch_size"],
                                            config["stride"], config["batch_size"],
@@ -122,7 +193,8 @@ def main() -> None:
     parser.add_argument("--dice-weight", type=float, default=1.0)
     parser.add_argument("--positive-weight", type=float, default=1.0)
     parser.add_argument("--threshold", type=float, default=0.5)
-    parser.add_argument("--full-validation-every", type=int, default=4)
+    parser.add_argument("--patch-validation-samples", type=int, default=8192)
+    parser.add_argument("--full-validation-every", type=int, default=5)
     parser.add_argument("--channels", type=_parse_channels, default=[16, 32, 64, 128])
     parser.add_argument("--norm-groups", type=int, default=8)
     parser.add_argument("--device", default="auto")
@@ -131,8 +203,10 @@ def main() -> None:
     parser.add_argument("--resume", default=None)
     parser.add_argument("--patch-cache", action="store_true")
     args = vars(parser.parse_args())
-    if args["epochs"] < 1 or args["batch_size"] < 1 or args["full_validation_every"] < 1:
-        parser.error("epochs, batch size and validation interval must be positive")
+    if (args["epochs"] < 1 or args["batch_size"] < 1
+            or args["full_validation_every"] < 1
+            or args["patch_validation_samples"] <= 0):
+        parser.error("epochs, batch size, validation interval and validation sample count must be positive")
     train(args)
 
 
