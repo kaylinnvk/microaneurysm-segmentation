@@ -7,30 +7,121 @@ import numpy as np
 import torch
 
 
-def _components(mask: np.ndarray) -> list[np.ndarray]:
+def _components(mask: np.ndarray) -> tuple[np.ndarray, int]:
+    """Return a compact component label map and the number of foreground labels."""
     count, labels, _, _ = cv2.connectedComponentsWithStats(
         mask.astype(np.uint8), connectivity=8
     )
-    return [labels == label for label in range(1, count)]
+    return labels, count - 1
 
 
-def _maximum_matches(predicted: list[np.ndarray], truth: list[np.ndarray]) -> int:
-    """Maximum-cardinality bipartite match where lesion masks overlap."""
-    edges = [[j for j, gt in enumerate(truth) if np.any(pred & gt)]
-             for pred in predicted]
-    assigned = [-1] * len(truth)
+def _maximum_cardinality_matching(
+    adjacency: list[list[int]], truth_count: int
+) -> int:
+    """Hopcroft-Karp matching over sparse, zero-based adjacency lists."""
+    predicted_count = len(adjacency)
+    unmatched = -1
+    pair_pred = [unmatched] * predicted_count
+    pair_truth = [unmatched] * truth_count
+    infinity = predicted_count + truth_count + 1
+    distance = [infinity] * predicted_count
+    shortest = infinity
 
-    def augment(pred_index: int, visited: set[int]) -> bool:
-        for gt_index in edges[pred_index]:
-            if gt_index in visited:
+    def build_layers() -> bool:
+        nonlocal shortest
+        queue = []
+        for pred_id in range(predicted_count):
+            if pair_pred[pred_id] == unmatched:
+                distance[pred_id] = 0
+                queue.append(pred_id)
+            else:
+                distance[pred_id] = infinity
+        shortest = infinity
+        head = 0
+        while head < len(queue):
+            pred_id = queue[head]
+            head += 1
+            if distance[pred_id] >= shortest:
                 continue
-            visited.add(gt_index)
-            if assigned[gt_index] < 0 or augment(assigned[gt_index], visited):
-                assigned[gt_index] = pred_index
-                return True
-        return False
+            for truth_id in adjacency[pred_id]:
+                next_pred = pair_truth[truth_id]
+                if next_pred == unmatched:
+                    shortest = distance[pred_id] + 1
+                elif distance[next_pred] == infinity:
+                    distance[next_pred] = distance[pred_id] + 1
+                    queue.append(next_pred)
+        return shortest != infinity
 
-    return sum(augment(i, set()) for i in range(len(predicted)))
+    matching = 0
+    while build_layers():
+        next_edge = [0] * predicted_count
+        for root in range(predicted_count):
+            if pair_pred[root] != unmatched or distance[root] != 0:
+                continue
+
+            stack = [root]
+            path_truth: list[int] = []
+            augmented = False
+            while stack:
+                pred_id = stack[-1]
+                advanced = False
+                while next_edge[pred_id] < len(adjacency[pred_id]):
+                    truth_id = adjacency[pred_id][next_edge[pred_id]]
+                    next_edge[pred_id] += 1
+                    next_pred = pair_truth[truth_id]
+                    if next_pred == unmatched:
+                        if distance[pred_id] + 1 != shortest:
+                            continue
+                        pair_pred[pred_id] = truth_id
+                        pair_truth[truth_id] = pred_id
+                        for index in range(len(path_truth) - 1, -1, -1):
+                            parent_pred = stack[index]
+                            parent_truth = path_truth[index]
+                            pair_pred[parent_pred] = parent_truth
+                            pair_truth[parent_truth] = parent_pred
+                        matching += 1
+                        augmented = True
+                        break
+                    if distance[next_pred] == distance[pred_id] + 1:
+                        stack.append(next_pred)
+                        path_truth.append(truth_id)
+                        advanced = True
+                        break
+                if augmented:
+                    break
+                if not advanced:
+                    distance[pred_id] = infinity
+                    stack.pop()
+                    if path_truth:
+                        path_truth.pop()
+
+    return matching
+
+
+def _maximum_matches(
+    predicted_labels: np.ndarray,
+    predicted_count: int,
+    truth_labels: np.ndarray,
+    truth_count: int,
+) -> int:
+    """Match components connected by any shared foreground pixel."""
+    if predicted_count == 0 or truth_count == 0:
+        return 0
+    overlap = (predicted_labels != 0) & (truth_labels != 0)
+    if not np.any(overlap):
+        return 0
+    # Unique scalar pair keys avoid an NxM matrix and a two-column pixel array.
+    truth_stride = truth_count + 1
+    pair_keys = (
+        predicted_labels[overlap].astype(np.int64) * truth_stride
+        + truth_labels[overlap]
+    )
+    unique_pairs = np.unique(pair_keys)
+    adjacency = [[] for _ in range(predicted_count)]
+    for key in unique_pairs:
+        pred_id, truth_id = divmod(int(key), truth_stride)
+        adjacency[pred_id - 1].append(truth_id - 1)
+    return _maximum_cardinality_matching(adjacency, truth_count)
 
 
 def segmentation_metrics(probabilities: torch.Tensor, target: torch.Tensor,
@@ -60,13 +151,14 @@ def segmentation_metrics(probabilities: torch.Tensor, target: torch.Tensor,
     sensitivity = tp / (tp + fn) if tp + fn else 1.0
     matched = lesion_count = false_positives = empty_fp = 0
     for p, gt in zip(pred.numpy(), labels.numpy()):
-        p_components, gt_components = _components(p), _components(gt)
-        n_matched = _maximum_matches(p_components, gt_components)
+        p_labels, p_count = _components(p)
+        gt_labels, gt_count = _components(gt)
+        n_matched = _maximum_matches(p_labels, p_count, gt_labels, gt_count)
         matched += n_matched
-        lesion_count += len(gt_components)
-        false_positives += len(p_components) - n_matched
-        if not gt_components:
-            empty_fp += len(p_components)
+        lesion_count += gt_count
+        false_positives += p_count - n_matched
+        if gt_count == 0:
+            empty_fp += p_count
     return {
         "dice": dice, "iou": iou, "precision": precision,
         "sensitivity": sensitivity,
@@ -118,23 +210,25 @@ class SegmentationMetricsAccumulator:
         tp = int((pred & labels).sum())
         fp = int((pred & ~labels).sum())
         fn = int((~pred & labels).sum())
-        predicted_components = _components(pred.numpy())
-        target_components = _components(labels.numpy())
-        matched = _maximum_matches(predicted_components, target_components)
-        false_positives = len(predicted_components) - matched
-        is_empty = not target_components
+        predicted_labels, predicted_count = _components(pred.numpy())
+        target_labels, target_count = _components(labels.numpy())
+        matched = _maximum_matches(
+            predicted_labels, predicted_count, target_labels, target_count
+        )
+        false_positives = predicted_count - matched
+        is_empty = target_count == 0
 
         self.tp += tp
         self.fp += fp
         self.fn += fn
         self.matched += matched
-        self.lesions += len(target_components)
+        self.lesions += target_count
         self.false_positives += false_positives
         self.empty_images += int(is_empty)
         self.empty_image_false_positives += false_positives if is_empty else 0
         self.image_count += 1
         return _format_metrics(
-            tp, fp, fn, matched, len(target_components), false_positives,
+            tp, fp, fn, matched, target_count, false_positives,
             false_positives if is_empty else 0, int(is_empty), 1,
         )
 
