@@ -85,11 +85,26 @@ def segmentation_metrics_variable(
     """Compute the same pooled/image-level metrics for differently sized images."""
     if len(probabilities) != len(targets):
         raise ValueError("probabilities and targets must have equal lengths")
-    if not 0 <= threshold <= 1:
-        raise ValueError("threshold must be in [0,1]")
-    tp = fp = fn = matched = lesions = false_positives = empty_fp = 0
-    empty_images = 0
+    accumulator = SegmentationMetricsAccumulator(threshold)
     for probability, target in zip(probabilities, targets):
+        accumulator.update(probability, target)
+    return accumulator.compute()
+
+
+class SegmentationMetricsAccumulator:
+    """Incrementally pool pixel and image-wise lesion statistics."""
+
+    def __init__(self, threshold: float = 0.5):
+        if not 0 <= threshold <= 1:
+            raise ValueError("threshold must be in [0,1]")
+        self.threshold = threshold
+        self.tp = self.fp = self.fn = 0
+        self.matched = self.lesions = 0
+        self.false_positives = self.empty_image_false_positives = 0
+        self.empty_images = self.image_count = 0
+
+    def update(self, probability: torch.Tensor, target: torch.Tensor) -> dict[str, float | int]:
+        """Accumulate one image and return its image-level metric record."""
         probs = torch.as_tensor(probability).detach().cpu()
         labels = torch.as_tensor(target).detach().cpu().bool()
         if probs.ndim == 3 and probs.shape[0] == 1:
@@ -98,19 +113,42 @@ def segmentation_metrics_variable(
             labels = labels[0]
         if probs.ndim != 2 or probs.shape != labels.shape:
             raise ValueError("Each probability and target must match as [H,W] or [1,H,W]")
-        pred = probs >= threshold
-        tp += int((pred & labels).sum())
-        fp += int((pred & ~labels).sum())
-        fn += int((~pred & labels).sum())
-        pred_components = _components(pred.numpy())
-        gt_components = _components(labels.numpy())
-        n_matched = _maximum_matches(pred_components, gt_components)
-        matched += n_matched
-        lesions += len(gt_components)
-        false_positives += len(pred_components) - n_matched
-        if not gt_components:
-            empty_images += 1
-            empty_fp += len(pred_components)
+
+        pred = probs >= self.threshold
+        tp = int((pred & labels).sum())
+        fp = int((pred & ~labels).sum())
+        fn = int((~pred & labels).sum())
+        predicted_components = _components(pred.numpy())
+        target_components = _components(labels.numpy())
+        matched = _maximum_matches(predicted_components, target_components)
+        false_positives = len(predicted_components) - matched
+        is_empty = not target_components
+
+        self.tp += tp
+        self.fp += fp
+        self.fn += fn
+        self.matched += matched
+        self.lesions += len(target_components)
+        self.false_positives += false_positives
+        self.empty_images += int(is_empty)
+        self.empty_image_false_positives += false_positives if is_empty else 0
+        self.image_count += 1
+        return _format_metrics(
+            tp, fp, fn, matched, len(target_components), false_positives,
+            false_positives if is_empty else 0, int(is_empty), 1,
+        )
+
+    def compute(self) -> dict[str, float | int]:
+        return _format_metrics(
+            self.tp, self.fp, self.fn, self.matched, self.lesions,
+            self.false_positives, self.empty_image_false_positives,
+            self.empty_images, self.image_count,
+        )
+
+
+def _format_metrics(tp: int, fp: int, fn: int, matched: int, lesions: int,
+                    false_positives: int, empty_fp: int, empty_images: int,
+                    image_count: int) -> dict[str, float | int]:
     dice = 2 * tp / (2 * tp + fp + fn) if 2 * tp + fp + fn else 1.0
     iou = tp / (tp + fp + fn) if tp + fp + fn else 1.0
     precision = tp / (tp + fp) if tp + fp else 1.0
@@ -119,7 +157,7 @@ def segmentation_metrics_variable(
         "dice": dice, "iou": iou, "precision": precision,
         "sensitivity": sensitivity,
         "lesion_sensitivity": matched / lesions if lesions else 1.0,
-        "false_positives_per_image": false_positives / len(targets) if targets else 0.0,
+        "false_positives_per_image": false_positives / image_count if image_count else 0.0,
         "empty_image_false_positives": empty_fp,
         "empty_images": empty_images,
     }

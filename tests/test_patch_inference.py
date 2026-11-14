@@ -2,6 +2,8 @@ import pytest
 import torch
 from torch import nn
 
+from src.data_processing.patches import extract_patch, generate_patch_coordinates
+from src.evaluation.merging import merge_patch_predictions
 from src.inference.patch_inference import predict_patches, reconstruct_probability_map
 
 
@@ -30,6 +32,49 @@ def test_full_image_reconstruction_covers_edges():
     result = reconstruct_probability_map(IdentityLogit(), image, 16, 8, 2)
     assert result.shape == (1, 21, 29)
     assert torch.all(result > 0.99)
+
+
+def test_streaming_reconstruction_matches_reference_with_overlaps_and_edges():
+    image = torch.rand(3, 21, 29)
+    model = IdentityLogit()
+    patch_size, stride, batch_size = 16, 8, 3
+    coords = generate_patch_coordinates((21, 29), patch_size, stride)
+    patches = torch.stack([extract_patch(image, coord, patch_size) for coord in coords])
+    patch_probs, _ = predict_patches(model, patches, coords, batch_size)
+    reference = merge_patch_predictions(
+        torch.zeros(1, 21, 29), patch_probs, coords
+    )
+
+    streamed = reconstruct_probability_map(
+        model, image, patch_size, stride, batch_size
+    )
+    assert torch.allclose(streamed, reference)
+
+    detailed = reconstruct_probability_map(
+        model, image, patch_size, stride, batch_size, return_patches=True
+    )
+    assert torch.allclose(detailed["probability_map"], reference)
+    assert detailed["coordinates"] == coords
+    assert torch.allclose(detailed["patch_probabilities"], patch_probs)
+
+
+class BatchTrackingModel(IdentityLogit):
+    def __init__(self):
+        super().__init__()
+        self.batch_sizes = []
+
+    def forward(self, x):
+        self.batch_sizes.append(len(x))
+        return super().forward(x)
+
+
+def test_reconstruction_never_exceeds_configured_batch_size():
+    model = BatchTrackingModel()
+    reconstruct_probability_map(
+        model, torch.rand(3, 29, 37), patch_size=8, stride=4, batch_size=3
+    )
+    assert len(model.batch_sizes) > 1
+    assert max(model.batch_sizes) <= 3
 
 
 class MixedStateModel(IdentityLogit):

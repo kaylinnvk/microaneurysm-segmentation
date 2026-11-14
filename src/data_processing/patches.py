@@ -1,8 +1,11 @@
 """Original-resolution patch extraction and training sampling."""
 
 import random
-import torch
+
+import cv2
 import numpy as np
+import torch
+
 
 def _positions(length: int, size: int, stride: int) -> list[int]:
     """Generate positions that also cover the final image edge."""
@@ -147,12 +150,23 @@ def sample_training_coordinates(
     if len(set(coordinates)) != len(coordinates):
         raise ValueError("Coordinates must be unique")
 
+    mask_array = (mask[0].detach().cpu().numpy() > 0).astype(np.uint8)
+    integral = cv2.integral(mask_array, sdepth=cv2.CV_32S)
+    height, width = mask_array.shape
     positive = []
     negative = []
-
     for coordinate in coordinates:
-        patch = extract_patch(mask, coordinate, patch_size)
-        if torch.any(patch > 0).item():
+        extract_patch(mask, coordinate, patch_size)
+        x, y = coordinate
+        if x < 0 or y < 0 or x + patch_size > width or y + patch_size > height:
+            raise ValueError("Patch coordinates are outside the image")
+        count = (
+            integral[y + patch_size, x + patch_size]
+            - integral[y, x + patch_size]
+            - integral[y + patch_size, x]
+            + integral[y, x]
+        )
+        if count > 0:
             positive.append(coordinate)
         else:
             negative.append(coordinate)
