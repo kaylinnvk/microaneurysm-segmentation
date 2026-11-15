@@ -8,6 +8,35 @@ from src.evaluation import full_image_valid_region as evaluator
 from src.evaluation.full_image import evaluate_full_images
 
 
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        (b"", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+        (b"abc", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
+    ],
+)
+def test_sha256_file_known_digests_without_file_digest(
+    tmp_path, monkeypatch, payload, expected
+):
+    path = tmp_path / "input.bin"
+    path.write_bytes(payload)
+    monkeypatch.delattr(evaluator.hashlib, "file_digest", raising=False)
+
+    assert evaluator._sha256_file(path) == expected
+    assert path.read_bytes() == payload
+
+
+def test_sha256_file_binary_data_spanning_multiple_chunks(tmp_path, monkeypatch):
+    payload = bytes(range(256)) * 10000
+    path = tmp_path / "large.bin"
+    path.write_bytes(payload)
+    expected = evaluator.hashlib.sha256(payload).hexdigest()
+    monkeypatch.delattr(evaluator.hashlib, "file_digest", raising=False)
+
+    assert evaluator._sha256_file(path) == expected
+    assert path.read_bytes() == payload
+
+
 class ConstantLogit(nn.Module):
     def __init__(self, logit=1.0):
         super().__init__()
@@ -174,6 +203,8 @@ def test_full_cli_report_and_checkpoint_preservation(tmp_path, monkeypatch):
     from src.models.patch_unet import PatchUNet
     from src.training.checkpoints import save_checkpoint
 
+    monkeypatch.delattr(hashlib, "file_digest", raising=False)
+
     class ValidationImages(list):
         root = tmp_path
 
@@ -227,6 +258,10 @@ def test_full_cli_report_and_checkpoint_preservation(tmp_path, monkeypatch):
     assert (
         report["experiment"]["checkpoint_sha256"]
         == hashlib.sha256(checkpoint_before).hexdigest()
+    )
+    assert (
+        report["experiment"]["validation_manifest_sha256"]
+        == hashlib.sha256(manifest.read_bytes()).hexdigest()
     )
     assert checkpoint_path.read_bytes() == checkpoint_before
     assert not (output / "best.pt").exists()

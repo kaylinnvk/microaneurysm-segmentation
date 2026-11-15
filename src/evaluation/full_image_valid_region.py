@@ -26,6 +26,15 @@ THRESHOLD = 0.5
 EXPECTED_VALID_IMAGES = 149
 
 
+def _sha256_file(path: Path) -> str:
+    """Return a file's SHA256 hex digest using Python 3.10-compatible APIs."""
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def load_model(checkpoint_path: Path, device: torch.device):
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     if "model_state_dict" not in checkpoint or "model_config" not in checkpoint:
@@ -220,12 +229,10 @@ def main() -> None:
         )
         return
     model, checkpoint = load_model(checkpoint_path, device)
-    with checkpoint_path.open("rb") as checkpoint_stream:
-        checkpoint_sha256 = hashlib.file_digest(checkpoint_stream, "sha256").hexdigest()
+    checkpoint_sha256 = _sha256_file(checkpoint_path)
     report = evaluate_full_images_with_fov(model, dataset, device)
     manifest_path = dataset.root / "data" / "splits" / "ddr" / "valid.csv"
-    with manifest_path.open("rb") as manifest_stream:
-        manifest_sha256 = hashlib.file_digest(manifest_stream, "sha256").hexdigest()
+    manifest_sha256 = _sha256_file(manifest_path)
     report["experiment"] = {
         "checkpoint": str(checkpoint_path),
         "checkpoint_epoch": checkpoint.get("epoch"),
