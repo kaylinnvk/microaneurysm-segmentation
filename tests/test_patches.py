@@ -1,5 +1,7 @@
 """Unit tests for original-resolution patch operations."""
 
+import random
+
 import pytest
 import torch
 
@@ -8,6 +10,35 @@ from src.data_processing.patches import (
     generate_patch_coordinates,
     sample_training_coordinates,
 )
+
+
+def _reference_sample_training_coordinates(
+    mask, coordinates, num_patches, positive_fraction=0.5, patch_size=256, seed=42
+):
+    """Pre-integral-image implementation retained as an equivalence oracle."""
+    positive = []
+    negative = []
+    for coordinate in coordinates:
+        patch = extract_patch(mask, coordinate, patch_size)
+        if torch.any(patch > 0).item():
+            positive.append(coordinate)
+        else:
+            negative.append(coordinate)
+
+    rng = random.Random(seed)
+    rng.shuffle(positive)
+    rng.shuffle(negative)
+    count = min(num_patches, len(coordinates))
+    target_positive = round(count * positive_fraction)
+    num_positive = min(target_positive, len(positive))
+    num_negative = min(count - num_positive, len(negative))
+    selected = positive[:num_positive] + negative[:num_negative]
+    if len(selected) < count:
+        chosen = set(selected)
+        remaining = [c for c in positive + negative if c not in chosen]
+        selected.extend(remaining[:count - len(selected)])
+    rng.shuffle(selected)
+    return selected
 
 
 def test_grid_covers_image_edges():
@@ -87,6 +118,42 @@ def test_sampling_is_reproducible():
     )
 
     assert a == b
+
+
+@pytest.mark.parametrize("mask_kind", ["empty", "positive"])
+def test_integral_sampling_matches_original_with_edge_coordinates(mask_kind):
+    height, width, patch_size = 19, 23, 8
+    mask = torch.zeros((1, height, width), dtype=torch.float32)
+    if mask_kind == "positive":
+        mask[0, 0, 0] = 0.25
+        mask[0, height - 1, width - 1] = 1
+        mask[0, 10, 12] = 0.01
+    coordinates = generate_patch_coordinates(
+        (height, width), patch_size=patch_size, stride=6
+    )
+    assert (width - patch_size, height - patch_size) in coordinates
+
+    expected = _reference_sample_training_coordinates(
+        mask, coordinates, num_patches=7, positive_fraction=0.6,
+        patch_size=patch_size, seed=123,
+    )
+    actual = sample_training_coordinates(
+        mask, coordinates, num_patches=7, positive_fraction=0.6,
+        patch_size=patch_size, seed=123,
+    )
+    assert actual == expected
+
+
+def test_integral_sampling_matches_original_for_all_candidates_and_seed():
+    mask = torch.zeros((1, 17, 21), dtype=torch.float32)
+    mask[0, 15, 19] = 2
+    coordinates = generate_patch_coordinates((17, 21), patch_size=8, stride=5)
+    for seed in (0, 42, 1234):
+        assert sample_training_coordinates(
+            mask, coordinates, len(coordinates), 0.5, patch_size=8, seed=seed
+        ) == _reference_sample_training_coordinates(
+            mask, coordinates, len(coordinates), 0.5, patch_size=8, seed=seed
+        )
 
 
 def test_invalid_patch_coordinate():

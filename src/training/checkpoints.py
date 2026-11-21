@@ -1,0 +1,63 @@
+"""Patch U-Net checkpoint helpers."""
+
+import random
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from src.models.patch_unet import PatchUNet
+
+
+def _rng_state(generator: torch.Generator | None = None) -> dict:
+    state = {
+        "python": random.getstate(),
+        "numpy": np.random.get_state(),
+        "torch_cpu": torch.get_rng_state(),
+        "torch_cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+        "dataloader_generator": generator.get_state() if generator is not None else None,
+    }
+    return state
+
+
+def _restore_rng_state(state: dict, generator: torch.Generator | None = None) -> None:
+    if "python" in state:
+        random.setstate(state["python"])
+    if "numpy" in state:
+        np.random.set_state(state["numpy"])
+    if "torch_cpu" in state:
+        torch.set_rng_state(state["torch_cpu"].cpu())
+    if state.get("torch_cuda") is not None and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all([value.cpu() for value in state["torch_cuda"]])
+    if generator is not None and state.get("dataloader_generator") is not None:
+        generator.set_state(state["dataloader_generator"].cpu())
+
+
+def save_checkpoint(path: str | Path, model: PatchUNet,
+                    optimizer: torch.optim.Optimizer | None, epoch: int,
+                    config: dict, metrics: dict,
+                    best_full_image_dice: float | None = None,
+                    generator: torch.Generator | None = None) -> None:
+    """Save a resumable checkpoint (optimizer may be absent for inference)."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    torch.save({"model_state_dict": model.state_dict(),
+                "optimizer_state_dict": optimizer.state_dict() if optimizer else None,
+                "epoch": int(epoch), "model_config": model.config,
+                "config": config, "metrics": metrics,
+                "best_full_image_dice": best_full_image_dice,
+                "rng_state": _rng_state(generator)}, target)
+
+
+def load_checkpoint(path: str | Path, model: PatchUNet,
+                    optimizer: torch.optim.Optimizer | None = None,
+                    map_location: str | torch.device = "cpu",
+                    generator: torch.Generator | None = None,
+                    restore_rng: bool = True) -> dict:
+    checkpoint = torch.load(path, map_location=map_location, weights_only=False)
+    model.load_state_dict(checkpoint["model_state_dict"])
+    if optimizer is not None and checkpoint.get("optimizer_state_dict") is not None:
+        optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+    if restore_rng and checkpoint.get("rng_state") is not None:
+        _restore_rng_state(checkpoint["rng_state"], generator)
+    return checkpoint

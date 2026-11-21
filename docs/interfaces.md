@@ -95,3 +95,45 @@ The learned MLP selector should implement the same callable interface (or use an
 | Integration | `src/pipeline.py`, `src/evaluation/merging.py` | Both models, selector, coordinates, checkpoint loading |
 
 Training templates are starters, not complete training implementations. Checkpoint paths and model architectures must be coordinated with the relevant teammate.
+
+## Patch U-Net baseline
+
+`src.models.patch_unet.PatchUNet` accepts `[B,3,256,256]` RGB float tensors in
+`[0,1]` and returns `[B,1,256,256]` logits. The default widths are
+`(16,32,64,128)` with GroupNorm (up to 8 groups); both can be changed in the
+constructor. `WeightedBCEDiceLoss` combines positive-weighted BCE-with-logits
+and soft Dice. Empty target/prediction pairs have zero Dice loss; an optional
+valid mask excludes pixels from both terms.
+
+Train on DDR train and validate on DDR valid (the script never opens test or
+IDRiD):
+
+```bash
+python -m src.training.train_patch_unet --epochs 50 --batch-size 8 \
+  --learning-rate 0.0001 --full-validation-every 4
+```
+
+The sampler remains Member A's `PatchDataset(sampling="balanced")` with no
+augmentation by default. `latest.pt` is resumable with `--resume`; `best.pt`
+is selected by pooled full-image Dice at `--threshold`, using exhaustive
+256/128 patches and shared overlap averaging. Each checkpoint stores model and
+optimizer state, epoch, architecture/configuration and latest metrics. Full
+image validation reports pooled Dice/IoU, precision, sensitivity, 8-connected
+lesion sensitivity with maximum-cardinality overlap matching, false positives
+per image, and the count on empty images. Patch validation loss is diagnostic
+only and does not select checkpoints.
+
+`src.inference.patch_inference.predict_patches(model, patches, coordinates,
+batch_size=16, device=None)` accepts `[N,3,P,P]`, preserves input order, and
+returns CPU probabilities `[N,1,P,P]` plus matching integer `(x,y)` top-left
+coordinates. `reconstruct_probability_map(model, image, patch_size=256,
+stride=128, batch_size=16, return_patches=False)` accepts `[3,H,W]` and
+returns `[1,H,W]` probabilities. With `return_patches=True`, it returns a
+mapping containing the merged map, individual patch probabilities, and their
+coordinates. Coordinates are original-resolution pixels; tensor indexing is
+`[..., y:y+P, x:x+P]`.
+
+`src.evaluation.benchmark.benchmark_inference` reports mean, p50, p95, and
+patches/second for model-only latency per patch and per batch, plus complete
+full-image extraction, inference, and merging time, with warmup and CUDA
+synchronization. Model-only timing excludes tensor transfer.
