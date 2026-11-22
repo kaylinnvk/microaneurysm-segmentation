@@ -28,6 +28,31 @@ def checkpoint_preprocessing(checkpoint: dict) -> str:
     return preprocessing
 
 
+def checkpoint_evaluation_settings(checkpoint: dict) -> dict:
+    """Read the saved Patch U-Net input/evaluation contract.
+
+    Legacy checkpoints predate these fields and are interpreted using the
+    historic baseline defaults.  Callers must use this contract rather than
+    silently applying current CLI defaults to a checkpoint.
+    """
+    config = checkpoint.get("config") or {}
+    settings = {
+        "preprocessing": checkpoint_preprocessing(checkpoint),
+        "patch_size": config.get("patch_size", 256),
+        "stride": config.get("stride", 128),
+        "threshold": config.get("threshold", 0.5),
+    }
+    if (not isinstance(settings["patch_size"], int)
+            or not isinstance(settings["stride"], int)
+            or settings["patch_size"] <= 0
+            or not 0 < settings["stride"] <= settings["patch_size"]):
+        raise ValueError("Checkpoint patch size and stride are invalid")
+    if not isinstance(settings["threshold"], (int, float)) or not 0 <= settings["threshold"] <= 1:
+        raise ValueError("Checkpoint threshold must be between 0 and 1")
+    settings["threshold"] = float(settings["threshold"])
+    return settings
+
+
 def _rng_state(generator: torch.Generator | None = None) -> dict:
     state = {
         "python": random.getstate(),

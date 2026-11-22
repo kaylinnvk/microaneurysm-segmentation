@@ -32,7 +32,9 @@ from src.data_processing.datasets import RetinalDataset
 from src.evaluation.metrics import SegmentationMetricsAccumulator
 from src.inference.patch_inference_optimized import reconstruct_probability_map
 from src.models.patch_unet import PatchUNet
-from src.training.checkpoints import checkpoint_preprocessing
+from src.training.checkpoints import (
+    checkpoint_evaluation_settings as saved_evaluation_settings,
+)
 
 
 DEFAULT_CHECKPOINT = (
@@ -118,12 +120,10 @@ def checkpoint_evaluation_settings(
     checkpoint: dict, args: argparse.Namespace
 ) -> tuple[str, int, int, float]:
     """Resolve and validate the preprocessing and geometry saved in a checkpoint."""
-    config = checkpoint.get("config") or {}
-    preprocessing = checkpoint_preprocessing(checkpoint)
-    defaults = {"patch_size": 256, "stride": 128, "threshold": 0.5}
+    saved_settings = saved_evaluation_settings(checkpoint)
     resolved = {}
-    for key, fallback in defaults.items():
-        saved = config.get(key, fallback)
+    for key in ("patch_size", "stride", "threshold"):
+        saved = saved_settings[key]
         requested = getattr(args, key)
         if requested is not None and requested != saved:
             raise ValueError(
@@ -131,11 +131,8 @@ def checkpoint_evaluation_settings(
                 f"checkpoint {key}={saved}; use the checkpoint setting."
             )
         resolved[key] = saved
-    if resolved["patch_size"] <= 0 or resolved["stride"] <= 0:
-        raise ValueError("Checkpoint patch size and stride must be positive.")
-    if not 0.0 <= resolved["threshold"] <= 1.0:
-        raise ValueError("Checkpoint threshold must be between 0 and 1.")
-    return preprocessing, resolved["patch_size"], resolved["stride"], resolved["threshold"]
+    return (saved_settings["preprocessing"], resolved["patch_size"],
+            resolved["stride"], resolved["threshold"])
 
 
 def safe_name(value: Any, index: int) -> str:
