@@ -1,0 +1,151 @@
+"""Experiment storage and random states for coarse U-Net training."""
+
+import csv
+import hashlib
+import random
+import shutil
+from datetime import datetime
+from pathlib import Path
+
+import numpy as np
+import torch
+import yaml
+
+
+def seed_all(seed):
+    random.seed(seed)
+    np.random.seed(seed % (2**32))
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def rng_state():
+    return {
+        "python": random.getstate(),
+        "numpy": np.random.get_state(),
+        "cpu": torch.get_rng_state(),
+        "cuda": (
+            torch.cuda.get_rng_state_all()
+            if torch.cuda.is_available() else None
+        ),
+    }
+
+
+def restore_rng(state):
+    random.setstate(state["python"])
+    np.random.set_state(state["numpy"])
+    torch.set_rng_state(state["cpu"].cpu())
+
+    if state["cuda"] is not None and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all(
+            [value.cpu() for value in state["cuda"]]
+        )
+
+
+def atomic_save(path, payload):
+    temporary = path.with_suffix(".tmp")
+    torch.save(payload, temporary)
+    temporary.replace(path)
+
+
+def write_history(directory, history):
+    temporary = directory / "history.tmp"
+
+    with temporary.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(
+            handle, fieldnames=list(history[0])
+        )
+        writer.writeheader()
+        writer.writerows(history)
+
+    temporary.replace(directory / "history.csv")
+
+
+def fingerprints(root):
+    names = [
+        "src/models/coarse_unet.py",
+        "src/training/train_coarse_unet.py",
+        "src/training/coarse_loss.py",
+        "src/training/coarse_io.py",
+        "configs/data.yaml",
+        "configs/experiment.yaml",
+        "data/splits/ddr/train.csv",
+        "data/splits/ddr/valid.csv",
+    ]
+
+    names += [
+        str(path.relative_to(root)).replace("\\", "/")
+        for path in sorted(
+            (root / "src/data_processing").glob("*.py")
+        )
+    ]
+
+    return {
+        name: hashlib.sha256(
+            (root / name).read_bytes()
+        ).hexdigest()
+        for name in names
+    }
+
+
+def prepare_run(root, output_root, settings, resume):
+    if resume:
+        path = Path(resume).resolve()
+
+        if path.name != "last.pt":
+            raise ValueError(
+                "Resume from last.pt, not a best checkpoint."
+            )
+
+        # Load only your own trusted checkpoints.
+        saved = torch.load(
+            path, map_location="cpu", weights_only=False
+        )
+
+        previous = dict(saved["settings"])
+        current = dict(settings)
+        previous.pop("epochs", None)
+        current.pop("epochs", None)
+
+        if previous != current:
+            raise ValueError(
+                "Resume requires the same code and settings "
+                "except the total epoch count."
+            )
+
+        if settings["epochs"] <= saved["epoch"]:
+            raise ValueError(
+                "Total epochs must exceed the saved epoch."
+            )
+
+        directory = path.parent
+
+    else:
+        saved = None
+        output_root = Path(output_root)
+
+        if not output_root.is_absolute():
+            output_root = root / output_root
+
+        label = "smoke" if settings["max_batches"] else "train"
+        directory = output_root / (
+            f"coarse_{label}_{datetime.now():%Y%m%d_%H%M%S_%f}"
+        )
+        directory.mkdir(parents=True, exist_ok=False)
+
+        # Copy code/configuration/manifests, never raw datasets.
+        for name in settings["source_hashes"]:
+            target = directory / "source_snapshot" / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(root / name, target)
+
+    name = (
+        f"resume_{datetime.now():%Y%m%d_%H%M%S_%f}.yaml"
+        if resume else "settings.yaml"
+    )
+
+    with (directory / name).open("w", encoding="utf-8") as handle:
+        yaml.safe_dump(settings, handle)
+
+    return directory, saved
