@@ -1,10 +1,15 @@
 import random
 
 import numpy as np
+import pytest
 import torch
 
 from src.models.patch_unet import PatchUNet
-from src.training.checkpoints import load_checkpoint, save_checkpoint
+from src.training.checkpoints import (
+    checkpoint_preprocessing,
+    load_checkpoint,
+    save_checkpoint,
+)
 
 
 def test_checkpoint_roundtrip(tmp_path):
@@ -50,3 +55,17 @@ def test_old_checkpoint_without_rng_metadata_loads(tmp_path):
     torch.save({"model_state_dict": model.state_dict(), "epoch": 4}, path)
     checkpoint = load_checkpoint(path, model, optimizer)
     assert checkpoint["epoch"] == 4
+
+
+def test_checkpoint_preprocessing_defaults_to_baseline_and_validates_resume(tmp_path):
+    model = PatchUNet(channels=(8, 16))
+    path = tmp_path / "paper.pt"
+    save_checkpoint(
+        path, model, None, 1, {"preprocessing": "paper"}, {},
+    )
+    checkpoint = torch.load(path, weights_only=False)
+    assert checkpoint_preprocessing(checkpoint) == "paper"
+    with pytest.raises(ValueError, match="preprocessing mismatch"):
+        load_checkpoint(path, PatchUNet(channels=(8, 16)),
+                        expected_preprocessing="baseline")
+    assert checkpoint_preprocessing({"config": {}}) == "baseline"

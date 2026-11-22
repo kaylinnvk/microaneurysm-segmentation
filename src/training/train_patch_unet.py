@@ -76,12 +76,14 @@ def _should_run_full_validation(epoch: int, epochs: int, interval: int) -> bool:
     return epoch % interval == 0 or epoch == epochs
 
 
-def _epoch(model, loader, criterion, device, optimizer=None):
+def _epoch(model, loader, criterion, device, optimizer=None, label="epoch"):
     training = optimizer is not None
     model.train(training)
     total = 0.0
     batches = 0
-    for batch in loader:
+    total_batches = len(loader)
+    progress_interval = max(1, total_batches // 10)
+    for batch_index, batch in enumerate(loader, start=1):
         images, masks = batch["image"].to(device), batch["mask"].to(device)
         if training:
             optimizer.zero_grad(set_to_none=True)
@@ -93,10 +95,14 @@ def _epoch(model, loader, criterion, device, optimizer=None):
                 optimizer.step()
         total += loss.detach().item()
         batches += 1
+        if batch_index % progress_interval == 0 or batch_index == total_batches:
+            print(f"[{label}] batch {batch_index}/{total_batches}", flush=True)
     return total / max(batches, 1)
 
 
 def train(config: dict) -> dict:
+    preprocessing = config.get("preprocessing", "baseline")
+    print(f"[setup] Preprocessing: {preprocessing}; device requested: {config['device']}", flush=True)
     seed = config["seed"]
     random.seed(seed)
     np.random.seed(seed)
@@ -111,14 +117,19 @@ def train(config: dict) -> dict:
                                     config["positive_weight"]).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=config["learning_rate"],
                                   weight_decay=config["weight_decay"])
+    print("[setup] Building training patch dataset...", flush=True)
     train_ds = PatchDataset(dataset="ddr", split="train", sampling="balanced",
                             patch_size=config["patch_size"], stride=config["stride"],
                             patches_per_image=config["patches_per_image"],
                             positive_fraction=config["positive_fraction"], seed=seed,
-                            cache=True, patch_cache=config["patch_cache"])
+                            cache=True, patch_cache=config["patch_cache"],
+                            preprocessing=preprocessing)
+    print(f"[setup] Training dataset ready: {len(train_ds)} patches.", flush=True)
+    print("[setup] Building validation patch dataset...", flush=True)
     valid_patches = PatchDataset(dataset="ddr", split="valid", sampling="grid",
                                  patch_size=config["patch_size"], stride=config["stride"],
-                                 cache=True)
+                                 cache=True, preprocessing=preprocessing)
+    print(f"[setup] Validation dataset ready: {len(valid_patches)} patches.", flush=True)
     subset_indices = _stratified_subset_indices(
         valid_patches, config["patch_validation_samples"], seed + 1
     )
@@ -127,7 +138,8 @@ def train(config: dict) -> dict:
         f"Patch validation patches: {len(valid_patches)} original, "
         f"{len(patch_valid_subset)} selected"
     )
-    valid_images = RetinalDataset("ddr", "valid", mode="original")
+    valid_images = RetinalDataset("ddr", "valid", mode=("paper" if preprocessing == "paper" else "original"),
+                                  image_size=(768, 768))
     generator = torch.Generator().manual_seed(seed)
     train_loader = DataLoader(train_ds, batch_size=config["batch_size"], shuffle=True,
                               num_workers=config["workers"], generator=generator)
@@ -138,20 +150,24 @@ def train(config: dict) -> dict:
     start_epoch = 1
     if config["resume"]:
         saved = load_checkpoint(
-            config["resume"], model, optimizer, device, generator=generator
+            config["resume"], model, optimizer, device, generator=generator,
+            expected_preprocessing=preprocessing,
         )
         start_epoch = int(saved["epoch"]) + 1
         best_dice = float(saved.get("best_full_image_dice", float("-inf")))
     history = []
     for epoch in range(start_epoch, config["epochs"] + 1):
-        train_loss = _epoch(model, train_loader, criterion, device, optimizer)
-        valid_loss = _epoch(model, valid_loader, criterion, device)
+        print(f"[epoch {epoch}/{config['epochs']}] Training...", flush=True)
+        train_loss = _epoch(model, train_loader, criterion, device, optimizer, f"epoch {epoch} train")
+        print(f"[epoch {epoch}/{config['epochs']}] Patch validation...", flush=True)
+        valid_loss = _epoch(model, valid_loader, criterion, device, label=f"epoch {epoch} validation")
         record = {"epoch": epoch, "train_loss": train_loss,
                   "patch_valid_loss": valid_loss}
         validate_full = _should_run_full_validation(
             epoch, config["epochs"], config["full_validation_every"]
         )
         if validate_full:
+            print(f"[epoch {epoch}/{config['epochs']}] Full-image validation...", flush=True)
             metrics = evaluate_full_images(model, valid_images, config["patch_size"],
                                            config["stride"], config["batch_size"],
                                            config["threshold"], device)
@@ -202,6 +218,7 @@ def main() -> None:
     parser.add_argument("--output-dir", default="outputs/patch_unet")
     parser.add_argument("--resume", default=None)
     parser.add_argument("--patch-cache", action="store_true")
+    parser.add_argument("--preprocessing", choices=("baseline", "paper"), default="baseline")
     args = vars(parser.parse_args())
     if (args["epochs"] < 1 or args["batch_size"] < 1
             or args["full_validation_every"] < 1

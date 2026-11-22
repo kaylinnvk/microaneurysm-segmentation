@@ -32,6 +32,7 @@ from src.data_processing.datasets import RetinalDataset
 from src.evaluation.metrics import SegmentationMetricsAccumulator
 from src.inference.patch_inference_optimized import reconstruct_probability_map
 from src.models.patch_unet import PatchUNet
+from src.training.checkpoints import checkpoint_preprocessing
 
 
 DEFAULT_CHECKPOINT = (
@@ -61,10 +62,13 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--checkpoint", default=DEFAULT_CHECKPOINT)
     parser.add_argument("--output-dir", default=DEFAULT_OUTPUT)
-    parser.add_argument("--patch-size", type=int, default=256)
-    parser.add_argument("--stride", type=int, default=128)
+    parser.add_argument("--patch-size", type=int, default=None,
+                        help="Must match checkpoint config; defaults to its saved value.")
+    parser.add_argument("--stride", type=int, default=None,
+                        help="Must match checkpoint config; defaults to its saved value.")
     parser.add_argument("--batch-size", type=int, default=8)
-    parser.add_argument("--threshold", type=float, default=0.5)
+    parser.add_argument("--threshold", type=float, default=None,
+                        help="Must match checkpoint config; defaults to its saved value.")
     parser.add_argument("--device", default="auto")
     parser.add_argument("--num-examples", type=int, default=10)
     parser.add_argument(
@@ -108,6 +112,30 @@ def load_model(checkpoint_path: Path, device: torch.device) -> tuple[PatchUNet, 
     model.to(device)
     model.eval()
     return model, checkpoint
+
+
+def checkpoint_evaluation_settings(
+    checkpoint: dict, args: argparse.Namespace
+) -> tuple[str, int, int, float]:
+    """Resolve and validate the preprocessing and geometry saved in a checkpoint."""
+    config = checkpoint.get("config") or {}
+    preprocessing = checkpoint_preprocessing(checkpoint)
+    defaults = {"patch_size": 256, "stride": 128, "threshold": 0.5}
+    resolved = {}
+    for key, fallback in defaults.items():
+        saved = config.get(key, fallback)
+        requested = getattr(args, key)
+        if requested is not None and requested != saved:
+            raise ValueError(
+                f"--{key.replace('_', '-')}={requested} disagrees with "
+                f"checkpoint {key}={saved}; use the checkpoint setting."
+            )
+        resolved[key] = saved
+    if resolved["patch_size"] <= 0 or resolved["stride"] <= 0:
+        raise ValueError("Checkpoint patch size and stride must be positive.")
+    if not 0.0 <= resolved["threshold"] <= 1.0:
+        raise ValueError("Checkpoint threshold must be between 0 and 1.")
+    return preprocessing, resolved["patch_size"], resolved["stride"], resolved["threshold"]
 
 
 def safe_name(value: Any, index: int) -> str:
@@ -282,15 +310,18 @@ def run(args: argparse.Namespace) -> None:
     print(f"Output: {output_dir}", flush=True)
 
     model, checkpoint = load_model(checkpoint_path, device)
+    preprocessing, patch_size, stride, threshold = checkpoint_evaluation_settings(
+        checkpoint, args
+    )
     print(
         f"Loaded checkpoint epoch {checkpoint.get('epoch', 'unknown')} "
         f"with model config {model.config}",
         flush=True,
     )
 
-    # Match the training/evaluation code: DDR validation split, original-size
-    # images, and no augmentation or coarse resizing.
-    dataset = RetinalDataset("ddr", "valid", mode="original")
+    # Match the checkpoint's PatchDataset input coordinate system exactly.
+    dataset_mode = "paper" if preprocessing == "paper" else "original"
+    dataset = RetinalDataset("ddr", "valid", mode=dataset_mode)
     total_images = len(dataset)
     if args.max_images is not None:
         if args.max_images <= 0:
@@ -306,8 +337,8 @@ def run(args: argparse.Namespace) -> None:
         )
     print(
         f"Validation images: {image_count}/{total_images}; "
-        f"patch grid: {args.patch_size}/{args.stride}; "
-        f"threshold: {args.threshold}",
+        f"preprocessing: {preprocessing}; patch grid: {patch_size}/{stride}; "
+        f"threshold: {threshold}",
         flush=True,
     )
 
@@ -324,7 +355,7 @@ def run(args: argparse.Namespace) -> None:
     ):
         directory.mkdir(parents=True, exist_ok=True)
 
-    accumulator = SegmentationMetricsAccumulator(args.threshold)
+    accumulator = SegmentationMetricsAccumulator(threshold)
     rows: list[dict] = []
 
     for index in range(image_count):
@@ -340,8 +371,8 @@ def run(args: argparse.Namespace) -> None:
         probability_tensor = reconstruct_probability_map(
             model=model,
             image=image_tensor,
-            patch_size=args.patch_size,
-            stride=args.stride,
+            patch_size=patch_size,
+            stride=stride,
             batch_size=args.batch_size,
             device=device,
         )
@@ -357,7 +388,7 @@ def run(args: argparse.Namespace) -> None:
         probability = (
             probability_tensor.detach().cpu().squeeze(0).numpy().astype(np.float32)
         )
-        pred = probability >= args.threshold
+        pred = probability >= threshold
 
         tp_pixels = int(np.logical_and(pred, gt).sum())
         fp_pixels = int(np.logical_and(pred, ~gt).sum())
@@ -455,13 +486,14 @@ def run(args: argparse.Namespace) -> None:
         "checkpoint_epoch": checkpoint.get("epoch"),
         "dataset": "ddr",
         "split": "valid",
-        "mode": "original",
+        "preprocessing": preprocessing,
+        "mode": dataset_mode,
         "images_processed": image_count,
         "dataset_images": total_images,
-        "patch_size": args.patch_size,
-        "stride": args.stride,
+        "patch_size": patch_size,
+        "stride": stride,
         "batch_size": args.batch_size,
-        "threshold": args.threshold,
+        "threshold": threshold,
         "device": str(device),
         "metrics_match": (
             "SegmentationMetricsAccumulator.update(probability, mask), "
@@ -487,9 +519,11 @@ def run(args: argparse.Namespace) -> None:
 
 def main() -> None:
     args = parse_args()
-    if args.patch_size <= 0 or args.stride <= 0 or args.batch_size <= 0:
+    if ((args.patch_size is not None and args.patch_size <= 0)
+            or (args.stride is not None and args.stride <= 0)
+            or args.batch_size <= 0):
         raise ValueError("patch size, stride, and batch size must be positive.")
-    if not 0.0 <= args.threshold <= 1.0:
+    if args.threshold is not None and not 0.0 <= args.threshold <= 1.0:
         raise ValueError("--threshold must be between 0 and 1.")
     if args.num_examples <= 0 or args.dpi <= 0:
         raise ValueError("--num-examples and --dpi must be positive.")

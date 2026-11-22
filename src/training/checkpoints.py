@@ -9,6 +9,25 @@ import torch
 from src.models.patch_unet import PatchUNet
 
 
+VALID_PREPROCESSING = frozenset({"baseline", "paper"})
+
+
+def checkpoint_preprocessing(checkpoint: dict) -> str:
+    """Return a checkpoint's Patch U-Net input preprocessing contract.
+
+    Checkpoints created before preprocessing was recorded are baseline
+    checkpoints.  This preserves their existing inference behavior.
+    """
+    config = checkpoint.get("config") or {}
+    preprocessing = config.get("preprocessing", "baseline")
+    if preprocessing not in VALID_PREPROCESSING:
+        raise ValueError(
+            "Checkpoint preprocessing must be 'baseline' or 'paper'; "
+            f"got {preprocessing!r}"
+        )
+    return preprocessing
+
+
 def _rng_state(generator: torch.Generator | None = None) -> dict:
     state = {
         "python": random.getstate(),
@@ -53,8 +72,18 @@ def load_checkpoint(path: str | Path, model: PatchUNet,
                     optimizer: torch.optim.Optimizer | None = None,
                     map_location: str | torch.device = "cpu",
                     generator: torch.Generator | None = None,
-                    restore_rng: bool = True) -> dict:
+                    restore_rng: bool = True,
+                    expected_preprocessing: str | None = None) -> dict:
     checkpoint = torch.load(path, map_location=map_location, weights_only=False)
+    preprocessing = checkpoint_preprocessing(checkpoint)
+    if (
+        expected_preprocessing is not None
+        and preprocessing != expected_preprocessing
+    ):
+        raise ValueError(
+            "Checkpoint preprocessing mismatch: "
+            f"checkpoint={preprocessing!r}, requested={expected_preprocessing!r}"
+        )
     model.load_state_dict(checkpoint["model_state_dict"])
     if optimizer is not None and checkpoint.get("optimizer_state_dict") is not None:
         optimizer.load_state_dict(checkpoint["optimizer_state_dict"])

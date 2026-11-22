@@ -121,7 +121,7 @@ at least one channel exceeds intensity 13. An integral image measures the
 fraction of retinal pixels in each candidate patch. Filtering happens before
 balanced sampling, so MA annotations never influence FOV eligibility.
 `min_retina_coverage=0.0` is the default and disables filtering, preserving the
-original grid behavior. Treat 5% as a development setting: measure retained
+unrestricted full-image/patch-grid baseline. Treat 5% as a development setting: measure retained
 MA-positive patches and MA pixels on DDR train/validation before fixing a
 production value; never tune it on DDR test or IDRiD.
 
@@ -152,6 +152,16 @@ Patch-cache keys include both source paths, their size and nanosecond mtime,
 the patch coordinate, and patch size. Corrupt entries are ignored and rebuilt.
 The patch data cache and FOV coordinate cache are independent; either may be
 enabled without the other.
+
+## Evaluation default
+
+The standard Patch U-Net evaluators (`src.evaluation.full_image` and
+`src.evaluation.full_image_optimized`) compute metrics over every image pixel;
+they do not apply an FOV mask. `src.evaluation.full_image_valid_region` is a
+separate, opt-in diagnostic experiment and is not used by training or standard
+validation. This policy does not disable the paper-preprocessing fundus mask:
+that mask remains part of border-artifact suppression and may optionally be
+used for patch eligibility when `min_retina_coverage > 0`.
 
 ## Mask encoding and leakage precautions
 

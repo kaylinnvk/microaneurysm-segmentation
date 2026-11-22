@@ -14,14 +14,26 @@ from src.inference.patch_inference_optimized import (
     reconstruct_probability_map as optimized_map,
 )
 from src.models.patch_unet import PatchUNet
+from src.training.checkpoints import checkpoint_preprocessing
 
 
 @torch.inference_mode()
-def compare_implementations(checkpoint_path, threshold=0.5, batch_size=8, device="auto"):
+def compare_implementations(checkpoint_path, threshold=None, batch_size=8, device="auto"):
     target_device = torch.device(
         device if device != "auto" else "cuda" if torch.cuda.is_available() else "cpu"
     )
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    config = checkpoint.get("config") or {}
+    preprocessing = checkpoint_preprocessing(checkpoint)
+    patch_size = config.get("patch_size", 256)
+    stride = config.get("stride", 128)
+    saved_threshold = config.get("threshold", 0.5)
+    if threshold is not None and threshold != saved_threshold:
+        raise ValueError(
+            f"threshold={threshold} disagrees with checkpoint threshold={saved_threshold}; "
+            "use the checkpoint setting."
+        )
+    threshold = saved_threshold
     model_config = checkpoint["model_config"]
     model = PatchUNet(
         in_channels=model_config["in_channels"],
@@ -31,7 +43,9 @@ def compare_implementations(checkpoint_path, threshold=0.5, batch_size=8, device
     ).to(target_device)
     model.load_state_dict(checkpoint["model_state_dict"])
     model.eval()
-    dataset = RetinalDataset("ddr", "valid", mode="original")
+    dataset = RetinalDataset(
+        "ddr", "valid", mode="paper" if preprocessing == "paper" else "original"
+    )
     reference_metrics = SegmentationMetricsAccumulator(threshold)
     optimized_metrics = SegmentationMetricsAccumulator(threshold)
     max_absolute_difference = 0.0
@@ -45,13 +59,13 @@ def compare_implementations(checkpoint_path, threshold=0.5, batch_size=8, device
     for index in range(len(dataset)):
         sample = dataset[index]
         total_patch_count += len(generate_patch_coordinates(
-            tuple(sample["image"].shape[-2:]), 256, 128
+            tuple(sample["image"].shape[-2:]), patch_size, stride
         ))
         reference = reference_map(
-            model, sample["image"], 256, 128, batch_size, target_device
+            model, sample["image"], patch_size, stride, batch_size, target_device
         )
         optimized = optimized_map(
-            model, sample["image"], 256, 128, batch_size, target_device
+            model, sample["image"], patch_size, stride, batch_size, target_device
         )
         delta = (reference - optimized).abs()
         max_delta = float(delta.max())
@@ -92,8 +106,9 @@ def compare_implementations(checkpoint_path, threshold=0.5, batch_size=8, device
         "epoch": checkpoint.get("epoch"),
         "image_count": len(dataset),
         "total_patch_count": total_patch_count,
-        "patch_size": 256,
-        "stride": 128,
+        "preprocessing": preprocessing,
+        "patch_size": patch_size,
+        "stride": stride,
         "patches_per_image": "exhaustive complete grid with edge coverage",
         "threshold": threshold,
         "max_abs_probability_difference": max_absolute_difference,
@@ -120,7 +135,8 @@ def compare_implementations(checkpoint_path, threshold=0.5, batch_size=8, device
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", required=True)
-    parser.add_argument("--threshold", type=float, default=0.5)
+    parser.add_argument("--threshold", type=float, default=None,
+                        help="Must match checkpoint config; defaults to its saved value.")
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--output", default="outputs/patch_unet_validation_equivalence.json")

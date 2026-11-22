@@ -1,0 +1,3 @@
+image_id,image_path,mask_path
+sample_0,data/raw/ddr/images/train/sample_0.jpg,data/raw/ddr/masks/train/microaneurysms/sample_0.tif
+sample_1,data/raw/ddr/images/train/sample_1.jpg,data/raw/ddr/masks/train/microaneurysms/sample_1.tif

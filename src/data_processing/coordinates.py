@@ -12,10 +12,9 @@ def original_to_coarse(
     """Map an original-image point to the padded coarse image."""
     top, left, _, _ = metadata["padding"]
 
-    return (
-        x * metadata["scale_x"] + left,
-        y * metadata["scale_y"] + top,
-    )
+    crop_x, crop_y = metadata.get("crop_box", (0, 0, 0, 0))[:2]
+    return ((x - crop_x) * metadata["scale_x"] + left,
+            (y - crop_y) * metadata["scale_y"] + top)
 
 
 def coarse_to_original(
@@ -37,10 +36,9 @@ def coarse_to_original(
     ):
         raise ValueError("Point lies outside the valid image region")
 
-    return (
-        (x - left) / metadata["scale_x"],
-        (y - top) / metadata["scale_y"],
-    )
+    crop_x, crop_y = metadata.get("crop_box", (0, 0, 0, 0))[:2]
+    return ((x - left) / metadata["scale_x"] + crop_x,
+            (y - top) / metadata["scale_y"] + crop_y)
 
 
 def original_box_to_coarse(
@@ -116,13 +114,26 @@ def restore_probability_map(
         left:left + resized_w,
     ]
 
-    # Bilinearly interpolate probabilities to original resolution.
+    # Bilinearly interpolate probabilities.  Paper preprocessing restores to
+    # its crop first; baseline restores directly to its original canvas.
+    output_size = (original_h, original_w)
+    if "crop_box" in metadata:
+        x0, y0, x1, y1 = metadata["crop_box"]
+        output_size = (y1 - y0, x1 - x0)
     restored = F.interpolate(
         cropped.reshape(1, 1, resized_h, resized_w),
-        size=(original_h, original_w),
+        size=output_size,
         mode="bilinear",
         align_corners=False,
     )[0, 0]
+
+    # Paper preprocessing additionally crops before resize.  Restore into a
+    # zero-valued original canvas (probabilities outside the crop are invalid).
+    if "crop_box" in metadata:
+        x0, y0, x1, y1 = metadata["crop_box"]
+        canvas = restored.new_zeros((original_h, original_w))
+        canvas[y0:y1, x0:x1] = restored
+        restored = canvas
 
     if probability_map.ndim == 3:
         restored = restored.unsqueeze(0)

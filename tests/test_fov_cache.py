@@ -52,6 +52,18 @@ def test_fov_filter_uses_rgb_integral_coverage_and_keeps_coordinates():
     assert filter_fov_coordinates(image, coordinates, 4, 0.0) == coordinates
 
 
+def test_default_patch_dataset_never_applies_fov_filter(fov_dataset, monkeypatch):
+    monkeypatch.setattr(
+        "src.data_processing.datasets.filter_fov_coordinates",
+        lambda *args, **kwargs: pytest.fail("default patch dataset applied FOV filtering"),
+    )
+    dataset = PatchDataset(
+        "ddr", "train", sampling="grid", patch_size=4, stride=4,
+        root=fov_dataset,
+    )
+    assert _coordinates(dataset) == [("a", 0, 0), ("a", 4, 0), ("a", 0, 4), ("a", 4, 4)]
+
+
 def test_cache_miss_hit_and_balanced_reuse(fov_dataset, monkeypatch):
     kwargs = {
         "root": fov_dataset, "patch_size": 4, "stride": 4,

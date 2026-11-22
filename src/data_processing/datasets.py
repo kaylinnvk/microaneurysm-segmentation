@@ -20,7 +20,7 @@ from src.data_processing.patches import (
     generate_patch_coordinates,
     sample_training_coordinates,
 )
-from src.data_processing.preprocessing import resize_and_pad
+from src.data_processing.preprocessing import paper_preprocess, resize_and_pad
 from src.data_processing.patch_cache import PatchDiskCache
 
 
@@ -32,6 +32,9 @@ DATASET_SPLITS = {
 }
 
 MANIFEST_COLUMNS = {"image_id", "image_path", "mask_path"}
+# Full-grid patch generation is the experiment default.  A positive value is
+# an explicit opt-in to the legacy, RGB-derived FOV candidate filter.
+DEFAULT_MIN_RETINA_COVERAGE = 0.0
 
 
 def _read_manifest(manifest: Path) -> list[dict[str, str]]:
@@ -121,8 +124,8 @@ class RetinalDataset(Dataset):
         if split not in DATASET_SPLITS[dataset]:
             raise ValueError(f"Invalid split '{split}' for {dataset}")
 
-        if mode not in {"coarse", "original"}:
-            raise ValueError("mode must be 'coarse' or 'original'")
+        if mode not in {"coarse", "original", "paper"}:
+            raise ValueError("mode must be 'coarse', 'original', or 'paper'")
 
         if len(image_size) != 2 or any(
             not isinstance(s, int) or s <= 0
@@ -190,6 +193,10 @@ class RetinalDataset(Dataset):
                 image,
                 mask,
                 target_size=self.image_size,
+            )
+        elif self.mode == "paper":
+            image, mask, valid_mask, metadata = paper_preprocess(
+                image, mask, canvas_size=768
             )
         else:
             valid_mask = Image.new("L", image.size, 1)
@@ -271,12 +278,14 @@ class PatchDataset(Dataset):
         sampling: str = "balanced",
         patches_per_image: int = 32,
         positive_fraction: float = 0.5,
-        min_retina_coverage: float = 0.0,
+        min_retina_coverage: float = DEFAULT_MIN_RETINA_COVERAGE,
         seed: int = 42,
         root: str | Path = PROJECT_ROOT,
         transform=None,
         cache: bool = True,
         patch_cache: bool = False,
+        preprocessing: str = "baseline",
+        paper_canvas_size: int = 768,
     ):
         if dataset not in DATASET_SPLITS:
             raise ValueError(f"Unknown dataset: {dataset}")
@@ -286,6 +295,10 @@ class PatchDataset(Dataset):
 
         if sampling not in {"balanced", "grid"}:
             raise ValueError("sampling must be 'balanced' or 'grid'")
+        if preprocessing not in {"baseline", "paper"}:
+            raise ValueError("preprocessing must be 'baseline' or 'paper'")
+        if paper_canvas_size <= 0:
+            raise ValueError("paper_canvas_size must be positive")
 
         if sampling == "balanced" and split != "train":
             raise ValueError(
@@ -320,11 +333,14 @@ class PatchDataset(Dataset):
         self.transform = transform
         self.cache = cache
         self.patch_cache_enabled = patch_cache
+        self.preprocessing = preprocessing
+        self.paper_canvas_size = paper_canvas_size
+        self._paper_prepared: dict[tuple[str, str], tuple[Image.Image, Image.Image]] = {}
         self.patch_disk_cache = (
             PatchDiskCache(
                 self.root / "data" / "cache" / "patch_data"
             )
-            if patch_cache
+            if patch_cache and preprocessing == "baseline"
             else None
         )
 
@@ -349,7 +365,7 @@ class PatchDataset(Dataset):
                     raise ValueError(
                         f"Image-mask mismatch: {sample['image_id']}"
                     )
-            height, width = image_size[1], image_size[0]
+            height, width = (paper_canvas_size, paper_canvas_size) if preprocessing == "paper" else (image_size[1], image_size[0])
             grid = generate_patch_coordinates(
                 image_size=(height, width), patch_size=patch_size, stride=stride
             )
@@ -378,6 +394,8 @@ class PatchDataset(Dataset):
                 "min_retina_coverage": min_retina_coverage,
                 "intensity_threshold": 13,
                 "fov_algorithm_version": 1,
+                "preprocessing": preprocessing,
+                "paper_canvas_size": paper_canvas_size,
             }
             cache_key = make_cache_key(parameters)
             cache_path = (
@@ -395,14 +413,19 @@ class PatchDataset(Dataset):
 
         if cached_coordinates is None:
             eligible_coordinates = {}
-            for sample, image_path, _, grid in image_info:
+            for sample, image_path, mask_path, grid in image_info:
                 coordinates = grid
                 if self.min_retina_coverage > 0:
-                    with Image.open(image_path) as image:
-                        rgb_array = np.asarray(image.convert("RGB"))
-                    coordinates = filter_fov_coordinates(
-                        rgb_array, coordinates, patch_size, self.min_retina_coverage
-                    )
+                    with Image.open(image_path) as image, Image.open(mask_path) as mask:
+                        if preprocessing == "paper":
+                            prepared, _, fov, _ = paper_preprocess(image.convert("RGB"), mask.copy(), paper_canvas_size)
+                            rgb_array = np.asarray(prepared)
+                            # Use the paper's separately generated FOV, rather
+                            # than estimating one from the enhanced image.
+                            coordinates = [c for c in coordinates if np.asarray(fov)[c[1]:c[1]+patch_size, c[0]:c[0]+patch_size].mean() >= min_retina_coverage]
+                        else:
+                            rgb_array = np.asarray(image.convert("RGB"))
+                            coordinates = filter_fov_coordinates(rgb_array, coordinates, patch_size, self.min_retina_coverage)
                 eligible_coordinates[sample["image_id"]] = coordinates
             if use_cache and cache_path is not None and parameters is not None:
                 serialized = {
@@ -421,8 +444,12 @@ class PatchDataset(Dataset):
         for image_index, (sample, image_path, mask_path, _) in enumerate(image_info):
             coordinates = eligible_coordinates[sample["image_id"]]
             if sampling == "balanced":
-                with Image.open(mask_path) as mask:
-                    mask_array = (np.asarray(mask.copy()) > 0).astype(np.float32)
+                with Image.open(mask_path) as mask, Image.open(image_path) as image:
+                    if preprocessing == "paper":
+                        _, paper_mask, _, _ = paper_preprocess(image.convert("RGB"), mask.copy(), paper_canvas_size)
+                        mask_array = (np.asarray(paper_mask) > 0).astype(np.float32)
+                    else:
+                        mask_array = (np.asarray(mask.copy()) > 0).astype(np.float32)
                 coordinates = sample_training_coordinates(
                     torch.from_numpy(mask_array[None, ...]), coordinates,
                     patches_per_image, positive_fraction, patch_size,
@@ -471,13 +498,29 @@ class PatchDataset(Dataset):
         # Cache miss or caching disabled.
         box = (x, y, x + size, y + size)
 
-        with Image.open(image_path) as img:
-            image_patch = np.asarray(
-                img.convert("RGB").crop(box)
-            )
-
-        with Image.open(mask_path) as img:
-            mask_patch = np.asarray(img.crop(box))
+        # Some focused cache tests deliberately construct a minimal instance
+        # with ``__new__``.  Treat such legacy/minimal instances as baseline.
+        preprocessing = getattr(self, "preprocessing", "baseline")
+        if preprocessing == "paper":
+            key = (str(image_path), str(mask_path))
+            prepared_cache = getattr(self, "_paper_prepared", None)
+            if prepared_cache is None:
+                prepared_cache = self._paper_prepared = {}
+            if key not in prepared_cache:
+                with Image.open(image_path) as img, Image.open(mask_path) as ann:
+                    processed, processed_mask, _, _ = paper_preprocess(
+                        img.convert("RGB"), ann.copy(),
+                        getattr(self, "paper_canvas_size", 768),
+                    )
+                prepared_cache[key] = (processed, processed_mask)
+            image, mask = prepared_cache[key]
+        else:
+            with Image.open(image_path) as img:
+                image = img.convert("RGB")
+            with Image.open(mask_path) as img:
+                mask = img.copy()
+        image_patch = np.asarray(image.crop(box))
+        mask_patch = np.asarray(mask.crop(box))
 
         if mask_patch.ndim == 3:
             mask_patch = mask_patch[..., 0]
