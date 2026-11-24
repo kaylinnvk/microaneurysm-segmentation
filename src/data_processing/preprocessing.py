@@ -35,10 +35,10 @@ def _largest_circle(rgb):
     transformed = (255 / 1.3) * (rgb.astype(np.float32) / (255 / 1.5)) ** 2
     gray = cv2.cvtColor(np.clip(transformed, 0, 255).astype(np.uint8), cv2.COLOR_RGB2GRAY)
     contours, _ = cv2.findContours(gray, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    circles = [cv2.minEnclosingCircle(c) for c in contours if cv2.contourArea(c) > 0]
-    if not circles:
+    largest = max(contours, key=cv2.contourArea, default=None)
+    if largest is None or cv2.contourArea(largest) <= 0:
         return None
-    (x, y), radius = max(circles, key=lambda item: item[1])
+    (x, y), radius = cv2.minEnclosingCircle(largest)
     return (x, y, radius) if radius > 100 else None
 
 

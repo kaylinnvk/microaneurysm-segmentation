@@ -1,0 +1,12 @@
+# Paths are relative to the working directory. data_root contains data/splits/ddr.
+data_root: .
+output_root: outputs/paper_patch_unet
+device: auto
+seed: 42
+batch_size: 4
+num_workers: 0
+max_epochs: 200
+learning_rate: 0.0001
+scheduler_patience: 5
+early_stopping_patience: 20
+min_delta: 0.0
