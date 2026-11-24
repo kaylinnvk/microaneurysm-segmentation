@@ -80,9 +80,34 @@ def encode_paper_targets(mask: torch.Tensor) -> torch.Tensor:
     return target
 
 
-def build_loaders(config: TrainingConfig, generator: torch.Generator):
+def _loader_settings(config: TrainingConfig, device: str | torch.device) -> dict:
+    use_workers = config.num_workers > 0
+    return {
+        "num_workers": config.num_workers,
+        "persistent_workers": use_workers,
+        "multiprocessing_context": "spawn" if use_workers else None,
+        "prefetch_factor": 2 if use_workers else None,
+        "pin_memory": torch.device(device).type == "cuda",
+    }
+
+
+class _PersistentPaperLoader(DataLoader):
+    def __iter__(self):
+        if self._iterator is not None:
+            # Reusing workers skips the base-seed draw of a fresh iterator.
+            # Preserve the previous shuffle and main-process RNG streams.
+            torch.empty((), dtype=torch.int64).random_(generator=self.generator)
+        return super().__iter__()
+
+
+def build_loaders(
+    config: TrainingConfig, generator: torch.Generator, *, device: str | torch.device = "cpu",
+):
     """Keep all tiles, including empty tiles, and preserve patch sample metadata."""
     origins = generate_patch_coordinates((768, 768), 256, 256)
+    settings = _loader_settings(config, device)
+    loader_type = _PersistentPaperLoader if settings["persistent_workers"] else DataLoader
+    loader_kwargs = {key: value for key, value in settings.items() if value is not None}
     loaders = []
     for split in ("train", "valid"):
         dataset = PatchDataset(split=split, root=config.data_root, **PATCH_SETTINGS)
@@ -96,8 +121,8 @@ def build_loaders(config: TrainingConfig, generator: torch.Generator):
             if coordinates != origins:
                 raise ValueError(f"DDR {split} image {image_id} needs the complete nine-patch grid")
         training = split == "train"
-        loaders.append(DataLoader(
-            dataset, batch_size=config.batch_size, num_workers=config.num_workers,
+        loaders.append(loader_type(
+            dataset, batch_size=config.batch_size, **loader_kwargs,
             shuffle=training, drop_last=False, generator=generator if training else None,
         ))
     return tuple(loaders)
@@ -106,13 +131,14 @@ def build_loaders(config: TrainingConfig, generator: torch.Generator):
 def run_epoch(model, loader, criterion, device, optimizer=None) -> float:
     """Return sample-weighted mean MSE over all patches and RGB channels."""
     training = optimizer is not None
+    non_blocking = torch.device(device).type == "cuda"
     model.train(training)
     total = torch.zeros((), device=device, dtype=torch.float64)
     samples = 0
     with torch.enable_grad() if training else torch.no_grad():
         for batch in loader:
-            image = batch["image"].to(device)
-            target = encode_paper_targets(batch["mask"].to(device))
+            image = batch["image"].to(device, non_blocking=non_blocking)
+            target = encode_paper_targets(batch["mask"].to(device, non_blocking=non_blocking))
             if training:
                 optimizer.zero_grad(set_to_none=True)
             probabilities = model(image)
@@ -160,6 +186,7 @@ def _resolved_config(config: TrainingConfig, device: torch.device) -> dict:
         data_root=str(Path(config.data_root).resolve()),
         output_root=str(Path(config.output_root).resolve()),
         device=str(device),
+        data_loader=_loader_settings(config, device),
         patch_dataset=PATCH_SETTINGS,
         target="rgb_green_only_float32",
         loss="mean_squared_error_all_rgb_channels",
@@ -194,6 +221,9 @@ def _load_resume(path: Path, resolved: dict) -> dict:
     if saved.get("format") != CHECKPOINT_FORMAT or saved.get("kind") != "last":
         raise ValueError("Resume requires a paper Patch U-Net last_checkpoint.pt")
     allowed_changes = {"max_epochs", "output_root"}
+    if "data_loader" not in saved["config"]:
+        # Earlier checkpoints record the worker count and device separately.
+        allowed_changes.add("data_loader")
     previous = {k: v for k, v in saved["config"].items() if k not in allowed_changes}
     current = {k: v for k, v in resolved.items() if k not in allowed_changes}
     if previous != current:
@@ -235,7 +265,7 @@ def train(config: TrainingConfig, resume: str | Path | None = None) -> Path:
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
         optimizer, patience=config.scheduler_patience, **SCHEDULER_SETTINGS,
     )
-    train_loader, valid_loader = build_loaders(config, generator)
+    train_loader, valid_loader = build_loaders(config, generator, device=device)
     history = []
     progress = ValidationProgress()
     best_checkpoint = None

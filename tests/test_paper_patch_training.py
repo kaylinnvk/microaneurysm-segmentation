@@ -78,6 +78,96 @@ def test_loaders_keep_all_nine_patches_and_image_level_splits(data_root, monkeyp
             assert by_id["valid"] == origins
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda:0"])
+def test_zero_worker_loaders_omit_multiprocessing_options(data_root, monkeypatch, device):
+    def loader_without_processes(*args, **kwargs):
+        assert "multiprocessing_context" not in kwargs
+        assert "prefetch_factor" not in kwargs
+        return DataLoader(*args, **kwargs)
+
+    monkeypatch.setattr(paper, "DataLoader", loader_without_processes)
+    cfg = paper.TrainingConfig(data_root=str(data_root), num_workers=0)
+    for loader in paper.build_loaders(cfg, torch.Generator().manual_seed(42), device=device):
+        assert loader.num_workers == 0
+        assert not loader.persistent_workers
+        assert loader.multiprocessing_context is None
+        assert loader.prefetch_factor is None
+        assert loader.pin_memory == (device == "cuda:0")
+
+
+def test_spawned_workers_preserve_epoch_order_and_rng(data_root):
+    cfg = paper.TrainingConfig(data_root=str(data_root), batch_size=1, num_workers=2)
+    generator = torch.Generator().manual_seed(cfg.seed)
+    train, valid = paper.build_loaders(cfg, generator, device="cpu")
+    for loader in (train, valid):
+        assert loader.num_workers == 2
+        assert loader.persistent_workers
+        assert loader.multiprocessing_context.get_start_method() == "spawn"
+        assert loader.prefetch_factor == 2
+        assert not loader.pin_memory
+    assert paper._resolved_config(cfg, torch.device("cpu"))["data_loader"] == {
+        "num_workers": 2,
+        "persistent_workers": True,
+        "multiprocessing_context": "spawn",
+        "prefetch_factor": 2,
+        "pin_memory": False,
+    }
+
+    def epochs(loaders, shuffle_generator):
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(cfg.seed)
+            for _ in range(2):
+                order = [
+                    [(batch["image_id"][0], tuple(batch["coordinate"][0].tolist())) for batch in loader]
+                    for loader in loaders
+                ]
+                yield order, shuffle_generator.get_state(), torch.get_rng_state()
+
+    # Fresh iterators consume a DataLoader seed every epoch, as before this change.
+    reference_generator = torch.Generator().manual_seed(cfg.seed)
+    reference_loaders = paper.build_loaders(replace(cfg, num_workers=0), reference_generator)
+    expected = list(epochs(reference_loaders, reference_generator))
+    actual = list(epochs((train, valid), generator))
+    for (order, shuffle_rng, cpu_rng), (expected_order, expected_shuffle, expected_cpu) in zip(
+        actual, expected, strict=True,
+    ):
+        assert order == expected_order
+        assert torch.equal(shuffle_rng, expected_shuffle)
+        assert torch.equal(cpu_rng, expected_cpu)
+
+
+@pytest.mark.parametrize("device", [
+    "cpu",
+    pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")),
+])
+def test_epoch_transfers_preserve_images_and_targets(device, monkeypatch):
+    image = torch.arange(12, dtype=torch.float32).reshape(1, 3, 2, 2) / 12
+    mask = torch.tensor([[[[0., 1.], [1., 0.]]]])
+    expected_target = paper.encode_paper_targets(mask)
+    batch = {"image": image, "mask": mask}
+    if device == "cuda":
+        batch = {key: value.pin_memory() for key, value in batch.items()}
+
+    transfers = []
+    tensor_to = torch.Tensor.to
+
+    def record_to(tensor, *args, **kwargs):
+        if tensor is batch["image"] or tensor is batch["mask"]:
+            transfers.append(kwargs["non_blocking"])
+        return tensor_to(tensor, *args, **kwargs)
+
+    def checked_mse(probabilities, target):
+        assert probabilities.device.type == target.device.type == device
+        assert torch.equal(probabilities.cpu(), image)
+        assert torch.equal(target.cpu(), expected_target)
+        return nn.functional.mse_loss(probabilities, target)
+
+    monkeypatch.setattr(torch.Tensor, "to", record_to)
+    mse = paper.run_epoch(nn.Identity(), [batch], checked_mse, device)
+    assert transfers == [device == "cuda"] * 2
+    assert mse == pytest.approx(nn.functional.mse_loss(image, expected_target).item())
+
+
 def test_loader_rejects_cross_split_source_image(data_root):
     manifest = data_root / "data" / "splits" / "ddr" / "valid.csv"
     manifest.write_text(
@@ -122,7 +212,7 @@ def synthetic_training(monkeypatch, data_root):
     def model():
         return nn.Sequential(nn.Conv2d(3, 3, 1), nn.Dropout(0.25), nn.Sigmoid())
 
-    def loaders(config, generator):
+    def loaders(config, generator, *, device):
         samples = [
             {"image": torch.full((3, 2, 2), i / 9), "mask": torch.full((1, 2, 2), float(i % 2))}
             for i in range(9)
@@ -166,6 +256,13 @@ def test_scheduler_stopping_and_best_checkpoint_track_validation(synthetic_train
     config_yaml = yaml.safe_load((directory / "resolved_config.yaml").read_text(encoding="utf-8"))
     assert config_yaml["patch_dataset"] == paper.PATCH_SETTINGS
     assert config_yaml["optimizer"]["name"] == "Adam"
+    assert config_yaml["data_loader"] == last["config"]["data_loader"] == {
+        "num_workers": 0,
+        "persistent_workers": False,
+        "multiprocessing_context": None,
+        "prefetch_factor": None,
+        "pin_memory": False,
+    }
 
 
 def test_resume_restores_random_order_optimizer_and_history_in_new_run(synthetic_training, monkeypatch):
@@ -186,6 +283,12 @@ def test_resume_restores_random_order_optimizer_and_history_in_new_run(synthetic
         paper.train(replace(full_config, seed=43), resume=checkpoint_path)
     with pytest.raises(ValueError, match="last_checkpoint"):
         paper.train(full_config, resume=first / "best_model.pt")
+    legacy = torch.load(checkpoint_path, weights_only=True)
+    del legacy["config"]["data_loader"]
+    legacy_path = first.parent / "legacy_checkpoint.pt"
+    torch.save(legacy, legacy_path)
+    resolved = paper._resolved_config(full_config, torch.device("cpu"))
+    assert paper._load_resume(legacy_path, resolved)["epoch"] == 1
     continued = paper.train(full_config, resume=checkpoint_path)
     assert len({first, continued, uninterrupted}) == 3
     assert {path.name: path.read_bytes() for path in first.iterdir()} == original_files

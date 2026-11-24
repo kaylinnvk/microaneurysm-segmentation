@@ -4,6 +4,8 @@ output_root: outputs/paper_patch_unet
 device: auto
 seed: 42
 batch_size: 4
+# Positive counts keep spawned workers and their preprocessing caches across
+# epochs with prefetch_factor=2. CUDA loaders use pinned memory.
 num_workers: 0
 max_epochs: 200
 learning_rate: 0.0001
