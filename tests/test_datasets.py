@@ -80,6 +80,16 @@ def test_retinal_dataset_coarse_metadata_and_dataloader(tiny_dataset):
     assert batch["image_id"] == ["sample_0", "sample_1"]
 
 
+def test_coarse_evaluation_keeps_original_annotation(tiny_dataset):
+    original = RetinalDataset("ddr", "train", mode="original", root=tiny_dataset)[0]
+    dataset = RetinalDataset("ddr", "train", image_size=(9, 9), root=tiny_dataset,
+                             include_original_mask=True)
+    sample = dataset[0]
+    assert sample["image_id"] == original["image_id"]
+    assert sample["mask"].shape == (1, 9, 9)
+    assert torch.equal(sample["original_mask"], original["mask"])
+
+
 @pytest.mark.parametrize("dataset", ["ddr", "idrid"])
 def test_retinal_dataset_original_mode(tiny_dataset, dataset):
     sample = RetinalDataset(dataset, "train", mode="original", root=tiny_dataset)[0]

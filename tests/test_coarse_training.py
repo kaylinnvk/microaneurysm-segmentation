@@ -1,11 +1,16 @@
 """Coarse training checks using synthetic data and temporary files."""
 
+import csv
 import tempfile
 from pathlib import Path
 
+import numpy as np
+import pytest
 import torch
+from PIL import Image
 from torch.utils.data import Dataset
 
+from src.training import train_coarse_unet as trainer
 from src.models.coarse_unet import CoarseUNet
 from src.training.coarse_io import (
     atomic_save,
@@ -175,3 +180,118 @@ def test_epoch_order_is_repeatable_after_restart():
     assert second == order(2)
     assert first != second
     assert sorted(second) == list(range(17))
+
+
+def test_coarse_defaults():
+    args = trainer.parse_args([])
+    assert (args.augmentation, args.scheduler, args.batch_size) == ("none", "none", 2)
+    assert args.positive_weight == 100
+    assert not args.no_amp
+
+
+def test_amp_overflow_skips_update_and_resets_growth_counter():
+    model = torch.nn.Conv2d(1, 1, 1)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4)
+    scaler = torch.amp.GradScaler("cpu", init_scale=8, growth_interval=2)
+    fail = iter([False, True, False])
+    model.weight.register_hook(
+        lambda grad: torch.full_like(grad, float("inf")) if next(fail) else grad
+    )
+    ones = torch.ones(1, 1, 2, 2)
+    batch = {"image": ones, "mask": ones, "valid_mask": ones}
+    stats = trainer.run_epoch(
+        model, [batch] * 3, torch.device("cpu"), optimizer, scaler,
+        {"amp": True, "positive_weight": 100, "max_batches": None},
+    )
+    assert stats["optimizer_updates"] == 2 and stats["skipped_updates"] == 1
+    assert optimizer.state[model.weight]["step"].item() == 2
+    assert scaler.get_scale() == 4
+
+
+def test_resized_dice_pools_only_valid_pixels():
+    logits = torch.tensor([[[[1., 1., 1.]]], [[[-1., -1., 1.]]]])
+    batch = {
+        "image": logits,
+        "mask": torch.tensor([[[[1., 0., 1.]]], [[[1., 1., 1.]]]]),
+        "valid_mask": torch.tensor([[[[1., 1., 0.]]], [[[1., 1., 0.]]]]),
+    }
+    stats = trainer.run_epoch(
+        torch.nn.Identity(), [batch], torch.device("cpu"), None, None,
+        {"amp": False, "positive_weight": 100, "max_batches": None},
+    )
+    assert stats["resized_dice"] == 2 / 5
+
+
+@pytest.mark.parametrize("augmentation", ["none", "geometric"])
+def test_run_resumes_at_plateau(tmp_path, monkeypatch, augmentation):
+    # One tiny, padded sample per split. Keep logits below zero for a stable
+    # validation Dice while AdamW continues to update trainable parameters.
+    config = tmp_path / "configs"
+    config.mkdir()
+    (config / "data.yaml").write_text("preprocessing: {image_size: [8, 8]}")
+    (config / "experiment.yaml").write_text(
+        "experiment: {seed: 42}\ntraining: {epochs: 8, learning_rate: 0.0001}\n"
+        "runtime: {device: cpu, num_workers: 0}\noutput: {directory: outputs}\n"
+    )
+    manifests = tmp_path / "data/splits/ddr"
+    manifests.mkdir(parents=True)
+    for split in ("train", "valid"):
+        mask = np.zeros((4, 8), dtype=np.uint8)
+        mask[1, 1 if split == "train" else 3] = 255
+        rgb = np.stack((mask, np.roll(mask, 1, axis=1), np.roll(mask, 1, axis=0)), axis=-1)
+        Image.fromarray(rgb).save(tmp_path / f"{split}.png")
+        Image.fromarray(mask).save(tmp_path / f"{split}_mask.png")
+        with (manifests / f"{split}.csv").open("w", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["image_id", "image_path", "mask_path"])
+            writer.writerow([split, f"{split}.png", f"{split}_mask.png"])
+
+    def small_model(**kwargs):
+        # A spatial kernel makes the gradient depend on the sampled orientation.
+        model = torch.nn.Conv2d(3, 1, 3, padding=1)
+        torch.nn.init.constant_(model.bias, -4)
+        return model
+
+    monkeypatch.setattr(trainer, "ROOT", tmp_path)
+    monkeypatch.setattr(trainer, "CoarseUNet", small_model)
+    monkeypatch.setattr(trainer, "fingerprints", lambda root: {})
+    options = ["--scheduler", "plateau", "--augmentation", augmentation]
+
+    def run(*args):
+        trainer.main(trainer.parse_args([*options, *args]))
+
+    def load(run_name, filename="last.pt"):
+        return torch.load(tmp_path / run_name / filename, weights_only=False)
+
+    run("--output-dir", "complete")
+    path = str(tmp_path / "interrupted/last.pt")
+    with monkeypatch.context() as patch:
+        def interrupt_publish(directory, saved):
+            raise OSError("Interrupted after last.pt")
+
+        patch.setattr(trainer, "publish_epoch", interrupt_publish)
+        with pytest.raises(OSError, match="Interrupted after last.pt"):
+            run("--epochs", "4", "--output-dir", "interrupted")
+    assert not (tmp_path / "interrupted/best_dice.pt").exists()
+    run("--epochs", "4", "--resume", path)
+    assert load("interrupted", "best_dice.pt")["epoch"] == 1
+    with pytest.raises(ValueError, match="same code and settings"):
+        run("--resume", path, "--scheduler", "none")
+    if augmentation == "geometric":
+        with pytest.raises(ValueError, match="same code and settings"):
+            run("--resume", path, "--augmentation", "none")
+    with pytest.raises(FileExistsError):
+        run("--output-dir", "interrupted")
+    run("--resume", path)
+
+    expected, resumed = load("complete"), load("interrupted")
+    assert resumed["scheduler"] == expected["scheduler"]
+    assert resumed["scaler"] == expected["scaler"]
+    torch.testing.assert_close(resumed["optimizer"], expected["optimizer"], rtol=0, atol=0)
+    torch.testing.assert_close(resumed["model"], expected["model"], rtol=0, atol=0)
+    assert load("interrupted", "best_dice.pt")["epoch"] == 1
+    for result in (expected, resumed):
+        rows = result["history"]
+        assert [row["learning_rate"] for row in rows] == [1e-4] * 7 + [5e-5]
+        assert [row["next_learning_rate"] for row in rows] == [1e-4] * 6 + [5e-5] * 2
+        assert all(row["train_optimizer_updates"] == 1 for row in rows)

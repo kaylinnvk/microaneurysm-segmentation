@@ -69,9 +69,7 @@ def main():
         mode="coarse",
         image_size=tuple(checkpoint["settings"]["image_size"]),
         root=ROOT,
-    )
-    original_dataset = RetinalDataset(
-        "ddr", "valid", mode="original", root=ROOT
+        include_original_mask=True,
     )
 
     count = len(coarse_dataset)
@@ -125,10 +123,6 @@ def main():
         with torch.inference_mode():
             for index in tqdm(range(count), desc="Original-resolution valid"):
                 coarse = coarse_dataset[index]
-                original = original_dataset[index]
-
-                if coarse["image_id"] != original["image_id"]:
-                    raise RuntimeError("Image IDs do not match.")
 
                 logits = model(coarse["image"][None].to(device))
                 coarse_probs = logits.float().sigmoid()[0].cpu()
@@ -137,7 +131,7 @@ def main():
                     coarse_probs, coarse["metadata"]
                 ).squeeze(0).numpy()
 
-                truth = original["mask"].squeeze(0).numpy() > 0
+                truth = coarse["original_mask"].squeeze(0).numpy() > 0
 
                 if probability.shape != truth.shape:
                     raise RuntimeError("Prediction/mask dimensions differ.")
@@ -163,7 +157,7 @@ def main():
                         record["positive_image_dice_sum"] += metrics["dice"]
 
                     writer.writerow({
-                        "image_id": original["image_id"],
+                        "image_id": coarse["image_id"],
                         "threshold": threshold,
                         "true_positive_pixels": tp,
                         "false_positive_pixels": predicted - tp,

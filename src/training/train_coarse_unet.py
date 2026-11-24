@@ -13,22 +13,31 @@ import yaml
 from torch.utils.data import DataLoader, get_worker_info
 from tqdm import tqdm
 
-from src.data_processing.augmentation import get_augmentation
 from src.data_processing.datasets import RetinalDataset
 from src.models.coarse_unet import CoarseUNet
 from src.training.coarse_loss import masked_loss
 from src.training.coarse_io import (
     atomic_save,
     fingerprints,
+    git_revision,
     prepare_run,
+    publish_epoch,
     restore_rng,
     rng_state,
     seed_all,
-    write_history,
 )
 
 
 ROOT = Path(__file__).resolve().parents[2]
+SCHEDULER_MONITOR = "valid_resized_dice"
+PLATEAU_OPTIONS = {
+    "mode": "max",
+    "factor": 0.5,
+    "patience": 5,
+    "threshold": 0.0,
+    "threshold_mode": "abs",
+    "min_lr": 1e-6,
+}
 
 
 def seed_worker(worker_id):
@@ -140,9 +149,12 @@ def run_epoch(model, loader, device, optimizer, scaler, settings):
 
                 elif settings["amp"]:
                     optimizer.zero_grad(set_to_none=True)
-                    scaler.update(
-                        new_scale=scaler.get_scale() / 2
-                    )
+                    # unscale_ recorded any non-finite gradient. Let AMP
+                    # apply its backoff and reset its growth tracker.
+                    previous_scale = scaler.get_scale()
+                    scaler.update()
+                    if scaler.get_scale() >= previous_scale:
+                        raise RuntimeError("Gradient norm overflow with finite gradients.")
                     skipped += 1
                     tqdm.write(
                         "Skipped invalid gradient update; "
@@ -156,8 +168,9 @@ def run_epoch(model, loader, device, optimizer, scaler, settings):
 
         with torch.no_grad():
             # Resized pixel Dice at probability >= 0.5.
-            pred = (logits >= 0) & (valid > 0)
-            truth = (target > 0) & (valid > 0)
+            valid_pixels = valid.bool()
+            pred = (logits >= 0) & valid_pixels
+            truth = (target > 0) & valid_pixels
             count = image.shape[0]
 
             totals += torch.stack([
@@ -170,6 +183,9 @@ def run_epoch(model, loader, device, optimizer, scaler, settings):
 
     # Release workers, including after a limited trial.
     del iterator
+
+    if training and not updates:
+        raise RuntimeError("No optimizer updates in this epoch. Check AMP and gradients.")
 
     loss_sum, overlap, predicted, actual = totals.cpu().tolist()
     seconds = time.perf_counter() - started
@@ -205,17 +221,24 @@ def main(args):
         if requested == "auto" else requested
     )
 
+    transform = None
+    packages = ["torch", "numpy", "Pillow"]
+    if args.augmentation != "none":
+        from src.data_processing.augmentation import get_augmentation
+
+        transform = get_augmentation(
+            "train", geometric=True, photometric=args.augmentation == "all"
+        )
+        packages.append("albumentationsx")
+
     settings = {
-        "format_version": 3,
+        "format_version": 4,
         "seed": int(config["experiment"]["seed"]),
         "epochs": (
             args.epochs if args.epochs is not None
             else int(config["training"]["epochs"])
         ),
-        "batch_size": (
-            args.batch_size if args.batch_size is not None
-            else int(config["training"]["batch_size"])
-        ),
+        "batch_size": args.batch_size,
         "workers": (
             args.workers if args.workers is not None
             else int(config["runtime"]["num_workers"])
@@ -230,6 +253,15 @@ def main(args):
             data["preprocessing"]["image_size"]
         ),
         "augmentation": args.augmentation,
+        "augmentation_transform": transform.to_dict() if transform is not None else None,
+        "scheduler": (
+            {
+                "name": "ReduceLROnPlateau",
+                "monitor": SCHEDULER_MONITOR,
+                "options": PLATEAU_OPTIONS,
+            }
+            if args.scheduler == "plateau" else None
+        ),
         "amp": device.type == "cuda" and not args.no_amp,
         "device": str(device),
         "max_batches": args.max_batches,
@@ -237,13 +269,9 @@ def main(args):
         "diagnostic_threshold": (
             "probability >= 0.5 at resized resolution"
         ),
-        "versions": {
-            name: version(name)
-            for name in (
-                "torch", "numpy", "Pillow", "albumentationsx"
-            )
-        },
+        "versions": {name: version(name) for name in packages},
         "source_hashes": fingerprints(ROOT),
+        "git_commit": git_revision(ROOT),
     }
 
     if (
@@ -255,17 +283,6 @@ def main(args):
             "Epochs/batch size must be positive; "
             "workers must be nonnegative."
         )
-
-    seed_all(settings["seed"])
-
-    transform = (
-        None if args.augmentation == "none"
-        else get_augmentation(
-            "train",
-            geometric=True,
-            photometric=args.augmentation == "all",
-        )
-    )
 
     datasets = {
         split: RetinalDataset(
@@ -279,11 +296,19 @@ def main(args):
         for split in ("train", "valid")
     }
 
+    # All policies start with the same weights, independent of transform setup.
+    seed_all(settings["seed"])
     model = CoarseUNet(**settings["model"]).to(device)
     optimizer = torch.optim.AdamW(
         model.parameters(),
         lr=settings["learning_rate"],
         weight_decay=settings["weight_decay"],
+    )
+    scheduler = (
+        torch.optim.lr_scheduler.ReduceLROnPlateau(
+            optimizer, **settings["scheduler"]["options"]
+        )
+        if settings["scheduler"] else None
     )
     scaler = torch.amp.GradScaler(
         "cuda", enabled=settings["amp"]
@@ -294,6 +319,7 @@ def main(args):
         config["output"]["directory"],
         settings,
         args.resume,
+        output_dir=args.output_dir,
     )
 
     history = []
@@ -304,6 +330,8 @@ def main(args):
     if saved:
         model.load_state_dict(saved["model"])
         optimizer.load_state_dict(saved["optimizer"])
+        if scheduler is not None:
+            scheduler.load_state_dict(saved["scheduler"])
         scaler.load_state_dict(saved["scaler"])
 
         history = saved["history"]
@@ -312,7 +340,7 @@ def main(args):
         best_dice = saved["best_valid_dice"]
 
         restore_rng(saved["rng_state"])
-        write_history(directory, history)
+        publish_epoch(directory, saved)
 
     print(
         f"Device: {device}; AMP: {settings['amp']}; "
@@ -333,7 +361,7 @@ def main(args):
             f"\nEpoch {epoch}/{settings['epochs']}",
             flush=True,
         )
-        row = {"epoch": epoch}
+        row = {"epoch": epoch, "learning_rate": optimizer.param_groups[0]["lr"]}
 
         for split in ("train", "valid"):
             loader = make_loader(
@@ -355,6 +383,9 @@ def main(args):
                 for key, value in stats.items()
             })
 
+        if scheduler is not None:
+            scheduler.step(row[settings["scheduler"]["monitor"]])
+        row["next_learning_rate"] = optimizer.param_groups[0]["lr"]
         better_loss = row["valid_loss"] < best_loss
         better_dice = row["valid_resized_dice"] > best_dice
 
@@ -368,21 +399,19 @@ def main(args):
             "epoch": epoch,
             "model": model.state_dict(),
             "optimizer": optimizer.state_dict(),
+            "scheduler": scheduler.state_dict() if scheduler is not None else None,
             "scaler": scaler.state_dict(),
             "best_valid_loss": best_loss,
             "best_valid_dice": best_dice,
+            "is_best_loss": better_loss,
+            "is_best_dice": better_dice,
             "settings": settings,
             "rng_state": rng_state(),
             "history": history,
         }
 
-        if better_loss:
-            atomic_save(directory / "best.pt", payload)
-        if better_dice:
-            atomic_save(directory / "best_dice.pt", payload)
-
         atomic_save(directory / "last.pt", payload)
-        write_history(directory, history)
+        publish_epoch(directory, payload)
 
         print(
             f"Loss train/valid: "
@@ -401,11 +430,14 @@ def main(args):
         )
 
 
-if __name__ == "__main__":
+def parse_args(argv=None):
     parser = argparse.ArgumentParser()
 
-    for name in ("epochs", "batch-size", "workers", "max-batches"):
+    for name in ("epochs", "workers", "max-batches"):
         parser.add_argument(f"--{name}", type=int)
+    parser.add_argument(
+        "--batch-size", type=int, default=2, help="Coarse baseline batch size: 2"
+    )
 
     parser.add_argument(
         "--positive-weight", type=float, default=100.0
@@ -416,8 +448,13 @@ if __name__ == "__main__":
         default="none",
     )
     parser.add_argument("--no-amp", action="store_true")
-    parser.add_argument("--resume")
-    args = parser.parse_args()
+    parser.add_argument("--scheduler", choices=("none", "plateau"), default="none")
+    destination = parser.add_mutually_exclusive_group()
+    destination.add_argument("--resume", help="Continue a compatible last.pt")
+    destination.add_argument(
+        "--output-dir", help="Exact new run directory, relative to repo or absolute"
+    )
+    args = parser.parse_args(argv)
 
     for name in ("epochs", "batch_size", "max_batches"):
         value = getattr(args, name)
@@ -433,4 +470,8 @@ if __name__ == "__main__":
     ):
         parser.error("positive-weight must be finite and positive")
 
-    main(args)
+    return args
+
+
+if __name__ == "__main__":
+    main(parse_args())

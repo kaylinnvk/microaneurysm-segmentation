@@ -34,6 +34,10 @@ DATASET_SPLITS = {
 MANIFEST_COLUMNS = {"image_id", "image_path", "mask_path"}
 
 
+def _binary_mask_tensor(mask):
+    return torch.from_numpy((np.asarray(mask) > 0).astype(np.float32)[None, ...])
+
+
 def _read_manifest(manifest: Path) -> list[dict[str, str]]:
     """Read a manifest and enforce identifiers safe for coordinate caching."""
     with manifest.open(newline="", encoding="utf-8") as f:
@@ -114,6 +118,7 @@ class RetinalDataset(Dataset):
         image_size: tuple[int, int] = (1024, 1024),
         root: str | Path = PROJECT_ROOT,
         transform=None,
+        include_original_mask: bool = False,
     ):
         if dataset not in DATASET_SPLITS:
             raise ValueError(f"Unknown dataset: {dataset}")
@@ -145,6 +150,7 @@ class RetinalDataset(Dataset):
         self.image_size = image_size
         self.root = Path(root)
         self.transform = transform
+        self.include_original_mask = include_original_mask
 
         # A caller may pass a plain ``A.Compose`` without declaring the
         # validity map as an additional mask target.  Register it here so
@@ -184,6 +190,8 @@ class RetinalDataset(Dataset):
             )
 
         original_w, original_h = image.size
+        # Evaluation needs the untouched annotation after restoring probabilities.
+        original_mask = _binary_mask_tensor(mask) if self.include_original_mask else None
 
         if self.mode == "coarse":
             image, mask, valid_mask, metadata = resize_and_pad(
@@ -232,12 +240,7 @@ class RetinalDataset(Dataset):
         )
 
         # Binary mask: [H, W] -> [1, H, W]
-        mask_array = (
-            np.asarray(mask) > 0
-        ).astype(np.float32)
-        mask_tensor = torch.from_numpy(
-            mask_array[None, ...]
-        )
+        mask_tensor = _binary_mask_tensor(mask)
 
         # Valid mask
         valid_array = (
@@ -247,13 +250,16 @@ class RetinalDataset(Dataset):
             valid_array[None, ...].copy()
         )
 
-        return {
+        result = {
             "image": image_tensor,
             "mask": mask_tensor,
             "valid_mask": valid_tensor,
             "image_id": sample["image_id"],
             "metadata": metadata,
         }
+        if original_mask is not None:
+            result["original_mask"] = original_mask
+        return result
 
 class PatchDataset(Dataset):
     """Load original-resolution patches for the patch U-Net

@@ -20,6 +20,7 @@ from PIL import Image
 from torch.utils.data import DataLoader
 
 from src.data_processing.datasets import PatchDataset, RetinalDataset
+from src.data_processing.augmentation import get_augmentation
 
 
 @pytest.fixture
@@ -57,6 +58,30 @@ def tiny_dataset(tmp_path):
 def flip_horizontal():
     """A deterministic spatial transform avoids flaky random augmentation tests."""
     return A.Compose([A.HorizontalFlip(p=1.0)])
+
+
+def test_coarse_geometric_policy_keeps_padded_targets_aligned(tiny_dataset):
+    options = dict(mode="coarse", image_size=(12, 12), root=tiny_dataset)
+    base = RetinalDataset("ddr", "train", **options)[0]
+    transform = get_augmentation("train", geometric=True, photometric=False)
+    dataset = RetinalDataset("ddr", "train", transform=transform, **options)
+    keys = ("image", "mask", "valid_mask")
+    # Enumerate the eight possible orientations of this asymmetric square.
+    expected = [
+        tuple(torch.rot90(base[key].flip([-1]) if flip else base[key], k, [-2, -1])
+              for key in keys)
+        for flip in (False, True) for k in range(4)
+    ]
+    transform.set_random_seed(42)
+    seen = set()
+    for _ in range(32):
+        sample = dataset[0]
+        matches = [i for i, orientation in enumerate(expected)
+                   if all(torch.equal(sample[key], value)
+                          for key, value in zip(keys, orientation))]
+        assert len(matches) == 1
+        seen.update(matches)
+    assert len(seen) > 1
 
 
 def test_retinal_original_flips_image_and_ma_mask_together(tiny_dataset):

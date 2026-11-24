@@ -4,6 +4,7 @@ import csv
 import hashlib
 import random
 import shutil
+import subprocess
 from datetime import datetime
 from pathlib import Path
 
@@ -62,6 +63,20 @@ def write_history(directory, history):
     temporary.replace(directory / "history.csv")
 
 
+def publish_epoch(directory, saved):
+    """Publish derived files only after last.pt commits the whole epoch."""
+    for name, selected in (
+        ("best.pt", saved["is_best_loss"]),
+        ("best_dice.pt", saved["is_best_dice"]),
+    ):
+        if selected:
+            target = directory / name
+            temporary = target.with_suffix(".tmp")
+            shutil.copyfile(directory / "last.pt", temporary)
+            temporary.replace(target)
+    write_history(directory, saved["history"])
+
+
 def fingerprints(root):
     names = [
         "src/models/coarse_unet.py",
@@ -89,7 +104,17 @@ def fingerprints(root):
     }
 
 
-def prepare_run(root, output_root, settings, resume):
+def git_revision(root):
+    try:
+        return subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=root, text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None  # Source hashes also identify checkouts copied without .git.
+
+
+def prepare_run(root, output_root, settings, resume, output_dir=None):
     if resume:
         path = Path(resume).resolve()
 
@@ -105,8 +130,10 @@ def prepare_run(root, output_root, settings, resume):
 
         previous = dict(saved["settings"])
         current = dict(settings)
-        previous.pop("epochs", None)
-        current.pop("epochs", None)
+        for recorded in (previous, current):
+            recorded.pop("epochs", None)
+            # Source/config/manifest hashes carry compatibility across commits.
+            recorded.pop("git_commit", None)
 
         if previous != current:
             raise ValueError(
@@ -114,9 +141,9 @@ def prepare_run(root, output_root, settings, resume):
                 "except the total epoch count."
             )
 
-        if settings["epochs"] <= saved["epoch"]:
+        if settings["epochs"] < saved["epoch"]:
             raise ValueError(
-                "Total epochs must exceed the saved epoch."
+                "Total epochs cannot be less than the saved epoch."
             )
 
         directory = path.parent
@@ -129,9 +156,12 @@ def prepare_run(root, output_root, settings, resume):
             output_root = root / output_root
 
         label = "smoke" if settings["max_batches"] else "train"
-        directory = output_root / (
-            f"coarse_{label}_{datetime.now():%Y%m%d_%H%M%S_%f}"
-        )
+        if output_dir is None:
+            directory = output_root / (
+                f"coarse_{label}_{datetime.now():%Y%m%d_%H%M%S_%f}"
+            )
+        else:
+            directory = root / output_dir
         directory.mkdir(parents=True, exist_ok=False)
 
         # Copy code/configuration/manifests, never raw datasets.
