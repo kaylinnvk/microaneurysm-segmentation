@@ -273,7 +273,7 @@ Strict mode took about 3.3× as long and used 0.56 GiB more peak allocated
 memory in this comparison. Epoch times cover the training pass and exclude
 validation and checkpoint saving.
 
-#### Completed original-resolution validation
+#### Earlier exploratory original-resolution validation
 
 Each run's `best_dice.pt` was evaluated on all 149 DDR validation images.
 Both evaluations used threshold 0.5. The pixel evaluator uses `probability > 0.5`
@@ -363,6 +363,63 @@ for seed in 42 123 2026; do
   done
 done
 ```
+
+#### Strict multi-seed results
+
+All six backups use commit `8a77e6fe8e69818d452d46ada01d6111854f65a6`
+and matching source and split hashes. They record CUDA AMP, PyTorch
+`2.5.1+cu121`, strict deterministic algorithms, cuDNN determinism enabled,
+cuDNN benchmarking disabled and `CUBLAS_WORKSPACE_CONFIG=:4096:8`. Each
+history contains 50 epochs at LR `1e-4` with no scheduler. The archived
+`last.pt` files are from epoch 50. Each `best_dice.pt` matches the first
+epoch attaining the highest resized validation Dice and the checkpoint epoch
+recorded by both evaluators.
+
+Both evaluators covered the same 149 DDR validation image IDs in manifest
+order at threshold 0.5. Pixel Dice is pooled at original resolution using
+`probability > 0.5`. Lesion evaluation uses `probability >= 0.5` and the
+same reviewed metrics file as the exploratory runs. All six archived
+metrics files and recorded hashes match SHA-256
+`3329c439809207785d68f1db7644696409f9cd83c402622075fbd66cba533174`.
+
+| Seed | Augmentation | Selected epoch | Pooled pixel Dice | Lesion sensitivity | Lesion false positives/image |
+|---:|---|---:|---:|---:|---:|
+| 42 | None | 29 | 0.4105 | 0.3885 | 3.43 |
+| 42 | Geometric | 49 | 0.4220 | 0.5004 | 4.65 |
+| 123 | None | 31 | 0.4227 | 0.4800 | 5.52 |
+| 123 | Geometric | 50 | 0.4247 | 0.4890 | 3.85 |
+| 2026 | None | 47 | 0.4000 | 0.5074 | 8.74 |
+| 2026 | Geometric | 45 | 0.4193 | 0.4937 | 3.82 |
+
+Paired differences are geometric augmentation minus no augmentation at the
+same seed. A negative false-positive difference indicates fewer false positives.
+
+| Seed | Δ pixel Dice | Δ lesion sensitivity | Δ lesion false positives/image |
+|---:|---:|---:|---:|
+| 42 | +0.0115 | +0.1119 | +1.22 |
+| 123 | +0.0020 | +0.0090 | −1.66 |
+| 2026 | +0.0193 | −0.0137 | −4.93 |
+
+| Across three seeds | Pixel Dice mean ± sample SD | Lesion sensitivity mean ± sample SD | Lesion false positives/image mean ± sample SD |
+|---|---:|---:|---:|
+| None | 0.4111 ± 0.0113 | 0.4587 ± 0.0623 | 5.90 ± 2.68 |
+| Geometric | 0.4220 ± 0.0027 | 0.4944 ± 0.0057 | 4.11 ± 0.47 |
+| Paired difference | +0.0109 ± 0.0087 | +0.0357 ± 0.0669 | −1.79 ± 3.08 |
+
+Geometric augmentation improved pixel Dice in all three pairs. At seed 42
+the higher lesion sensitivity came with more false positives. Seed 123
+improved on both lesion metrics, while seed 2026 had slightly lower
+sensitivity and substantially fewer false positives. These are descriptive
+validation results from three seeds on one split. DDR test and IDRiD remain
+reserved for later evaluation.
+
+For integration, use a predeclared checkpoint rule, such as seed 42 with
+selection by resized validation Dice, and hold the resulting coarse
+checkpoint fixed across selector comparisons. Smoke-test the trained coarse
+and patch models together, verify original-resolution alignment and patch
+merging, and compare selectors with fixed patch budgets, the same lesion
+protocol and a coarse-only reference. See [experiment conventions](experiments.md)
+and the [pipeline interfaces](interfaces.md).
 
 ## Resume training
 
