@@ -19,7 +19,9 @@ from src.training.coarse_loss import masked_loss
 from src.training.coarse_io import (
     append_diagnostic,
     atomic_save,
+    determinism_settings,
     diagnostic_runtime,
+    enable_strict_determinism,
     fingerprints,
     git_revision,
     prepare_run,
@@ -248,6 +250,8 @@ def main(args):
         ("cuda" if torch.cuda.is_available() else "cpu")
         if requested == "auto" else requested
     )
+    if args.deterministic:
+        enable_strict_determinism(device)
 
     transform = None
     packages = ["torch", "numpy", "Pillow"]
@@ -303,6 +307,8 @@ def main(args):
         "source_hashes": fingerprints(ROOT),
         "git_commit": git_revision(ROOT),
     }
+    if args.deterministic:
+        settings["determinism"] = determinism_settings()
 
     if (
         settings["epochs"] < 1
@@ -380,6 +386,7 @@ def main(args):
             git_commit=settings["git_commit"], seed=settings["seed"],
             batch_size=settings["batch_size"], workers=settings["workers"],
             amp=settings["amp"], augmentation=settings["augmentation"],
+            deterministic_requested=args.deterministic,
             scheduler=scheduler_settings, diagnostic_batches=args.diagnostic_batches,
             initial_model_sha256=tensor_fingerprint(model.state_dict()),
             runtime=diagnostic_runtime(device),
@@ -506,6 +513,10 @@ def parse_args(argv=None):
         default="none",
     )
     parser.add_argument("--no-amp", action="store_true")
+    parser.add_argument(
+        "--deterministic", action="store_true",
+        help="Use strict deterministic PyTorch algorithms and cuDNN settings",
+    )
     parser.add_argument(
         "--diagnostic-batches", type=int, default=0, metavar="N",
         help="Log initial state, runtime and the first N training batches per epoch (0 disables)",

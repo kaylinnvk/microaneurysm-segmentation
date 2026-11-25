@@ -201,6 +201,57 @@ Matching logs cover the sampled inputs and aggregate metrics. They do not
 establish bitwise equality of every GPU operation. The logger reads the batches
 already consumed by training and can add elapsed time.
 
+### Strict deterministic replay
+
+The first AIStation repeatability pair matched the initial weights, runtime
+settings, sampled batches and first batch loss. Batch 2 loss differed by
+about 2.15e-6. That is the first recorded numerical difference. Equal batch 1
+losses do not establish that the logits, gradients or first update matched.
+
+Use `--deterministic` to request strict PyTorch algorithms, enable cuDNN
+determinism and disable cuDNN benchmarking. Known unsupported operations
+raise an error naming the operation. On CUDA, export
+`CUBLAS_WORKSPACE_CONFIG=:4096:8` before starting Python. PyTorch 2.5.1 also
+accepts `:16:8`. Effective settings are saved in `settings.yaml` and the
+checkpoint, and are included in `diagnostics.jsonl` when batch logging is
+enabled. Without the flag, the trainer leaves backend settings as configured
+by the environment.
+
+Run the following from the AIStation checkout in a single GPU allocation
+once the strict-mode commit is available.
+
+```bash
+set -e
+source ../microaneurysm-segmentation-source/.venv/bin/activate
+git switch feature/coarse-unet
+git -c core.sshCommand='ssh -i /124040053/.aistation-ssh/github_aistation -o IdentitiesOnly=yes' \
+  pull --ff-only git@github.com:kaylinnvk/microaneurysm-segmentation.git feature/coarse-unet
+read -r -p 'Full strict-mode commit hash: ' repeat_commit
+[[ "$repeat_commit" =~ ^[0-9a-f]{40}$ ]]
+git switch --detach "$repeat_commit"
+test "$(git rev-parse HEAD)" = "$repeat_commit"
+git diff --quiet HEAD --
+export CUBLAS_WORKSPACE_CONFIG=:4096:8
+python -c 'import torch; assert torch.cuda.is_available(), "CUDA required"; print(torch.__version__, torch.version.cuda, torch.backends.cudnn.version(), torch.cuda.get_device_name())'
+
+for run in a b; do
+  python -u -m src.training.train_coarse_unet \
+    --epochs 2 --batch-size 2 --workers 2 --positive-weight 100 \
+    --augmentation geometric --scheduler none --diagnostic-batches 5 --deterministic \
+    --output-dir "outputs/coarse_repeat_geometric_strict_${run}"
+done
+
+diff -u outputs/coarse_repeat_geometric_strict_a/diagnostics.jsonl \
+        outputs/coarse_repeat_geometric_strict_b/diagnostics.jsonl
+```
+
+Both replays use fresh weights, CUDA AMP and the same augmentation policy.
+Compare the two strict runs with each other. Deterministic CUDA implementations
+can take more time and memory and can produce different floating-point results
+from the default implementations. Keep the GPU, software versions, worker
+count and data fixed. If an unsupported operation stops the first run, save
+the traceback before changing AMP or any model operation.
+
 ## Resume training
 
 Keep the whole run directory when moving a run, since a best checkpoint can

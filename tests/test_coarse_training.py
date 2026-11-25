@@ -16,6 +16,8 @@ from src.training import train_coarse_unet as trainer
 from src.models.coarse_unet import CoarseUNet
 from src.training.coarse_io import (
     atomic_save,
+    determinism_settings,
+    enable_strict_determinism,
     prepare_run,
     restore_rng,
     rng_state,
@@ -256,6 +258,51 @@ def test_coarse_defaults():
     assert args.positive_weight == 100
     assert not args.no_amp
     assert args.diagnostic_batches == 0
+    assert not args.deterministic
+
+
+@pytest.fixture
+def restore_determinism_flags():
+    previous = determinism_settings()
+    yield
+    torch.use_deterministic_algorithms(
+        previous["deterministic_algorithms"],
+        warn_only=previous["deterministic_warn_only"],
+    )
+    torch.backends.cudnn.deterministic = previous["cudnn_deterministic"]
+    torch.backends.cudnn.benchmark = previous["cudnn_benchmark"]
+
+
+def test_strict_determinism_rejects_invalid_cuda_workspace(monkeypatch):
+    before = determinism_settings()
+    for value in (None, "invalid"):
+        if value is None:
+            monkeypatch.delenv("CUBLAS_WORKSPACE_CONFIG", raising=False)
+        else:
+            monkeypatch.setenv("CUBLAS_WORKSPACE_CONFIG", value)
+        with pytest.raises(RuntimeError, match="CUBLAS_WORKSPACE_CONFIG.*before starting Python"):
+            enable_strict_determinism(torch.device("cuda"))
+        assert determinism_settings() == {**before, "CUBLAS_WORKSPACE_CONFIG": value}
+
+
+@pytest.mark.parametrize("workspace", [":4096:8", ":16:8"])
+def test_strict_determinism_errors_on_unsupported_operation(
+    monkeypatch, restore_determinism_flags, workspace,
+):
+    # Checking CUDA configuration and setting the flags needs no GPU.
+    monkeypatch.setenv("CUBLAS_WORKSPACE_CONFIG", workspace)
+    torch.use_deterministic_algorithms(True, warn_only=True)
+    torch.backends.cudnn.benchmark = True
+    enable_strict_determinism(torch.device("cuda"))
+    assert determinism_settings() == {
+        "deterministic_algorithms": True,
+        "deterministic_warn_only": False,
+        "cudnn_benchmark": False,
+        "cudnn_deterministic": True,
+        "CUBLAS_WORKSPACE_CONFIG": workspace,
+    }
+    with pytest.raises(RuntimeError, match="put_.*deterministic"):
+        torch.zeros(2).put_(torch.tensor([0]), torch.ones(1))
 
 
 def test_tensor_fingerprint_is_stable_and_includes_tensor_metadata():
@@ -355,7 +402,9 @@ def test_resized_dice_pools_only_valid_pixels():
     [("none", "none"), ("none", "plateau"), ("geometric", "plateau"),
      ("geometric", "plateau-loss")],
 )
-def test_run_resumes_at_plateau(tmp_path, monkeypatch, augmentation, policy):
+def test_run_resumes_at_plateau(
+    tmp_path, monkeypatch, restore_determinism_flags, augmentation, policy,
+):
     # One tiny, padded sample per split. Keep logits below zero for a stable
     # validation Dice while AdamW continues to update trainable parameters.
     config = tmp_path / "configs"
@@ -388,6 +437,9 @@ def test_run_resumes_at_plateau(tmp_path, monkeypatch, augmentation, policy):
     monkeypatch.setattr(trainer, "CoarseUNet", small_model)
     monkeypatch.setattr(trainer, "fingerprints", lambda root: {})
     options = ["--scheduler", policy, "--augmentation", augmentation]
+    diagnostics = augmentation == "geometric" and policy == "plateau"
+    if diagnostics:
+        options.append("--deterministic")
 
     if policy == "plateau-loss":
         make_loader, run_epoch = trainer.make_loader, trainer.run_epoch
@@ -416,7 +468,6 @@ def test_run_resumes_at_plateau(tmp_path, monkeypatch, augmentation, policy):
     def load(run_name, filename="last.pt"):
         return torch.load(tmp_path / run_name / filename, weights_only=False)
 
-    diagnostics = augmentation == "geometric" and policy == "plateau"
     diagnostic_args = ["--diagnostic-batches", "1"] if diagnostics else []
     run("--output-dir", "complete", *diagnostic_args)
     path = str(tmp_path / "interrupted/last.pt")
@@ -452,7 +503,10 @@ def test_run_resumes_at_plateau(tmp_path, monkeypatch, augmentation, policy):
         assert start["event"] == "start"
         assert len(start["initial_model_sha256"]) == 64
         assert start["runtime"]["device"] == "cpu"
-        assert "deterministic_algorithms" in start["runtime"]
+        assert start["deterministic_requested"]
+        assert expected["settings"]["determinism"]["deterministic_algorithms"]
+        for key, value in expected["settings"]["determinism"].items():
+            assert start["runtime"][key] == value
         assert first_batch["image_ids"] == ["train"]
         assert set(first_batch["sha256"]) == {"image", "mask", "valid_mask"}
         assert first_batch["epoch"] == first_batch["batch"] == 1
@@ -466,6 +520,8 @@ def test_run_resumes_at_plateau(tmp_path, monkeypatch, augmentation, policy):
         np.testing.assert_array_equal(before["numpy"][1], after["numpy"][1])
         assert before["numpy"][2:] == after["numpy"][2:]
         assert torch.equal(before["cpu"], after["cpu"])
+    else:
+        assert "determinism" not in expected["settings"]
     assert load("interrupted", "best_dice.pt")["epoch"] == best_dice_epoch
     if policy == "plateau-loss":
         assert resumed["settings"]["scheduler"]["monitor"] == "valid_loss"

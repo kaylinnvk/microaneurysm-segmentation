@@ -28,15 +28,20 @@ LEGACY_SCHEDULER_SOURCE_HASHES = {
     },
 }
 
-# The diagnostics added after 626927b are observational for every policy.
-PRE_DIAGNOSTIC_SOURCE_HASHES = {
+# Format-4 fingerprints at 626927b and 115d7ff. Both used the same training
+# semantics as the current defaults.
+COMPATIBLE_SOURCE_HASHES = {
     "src/training/train_coarse_unet.py": {
         "50f5746f8c10f9657f5908302566ca98662f6c7d75d09c52dfbf0a54e46c96da",
         "cf7d9a6ccf57c9c4a8e6cc3671222b3cb99e6501a21dd444ed7d569de114bff1",
+        "c6d64dd510022e8bc67fbb062bfc3150aba8d227418776886f37f76c9b3e86a0",
+        "29dcd39234da5ff69f6e448faafd7e87e1cc6c2714ae88543c5d73554aed7920",
     },
     "src/training/coarse_io.py": {
         "3b07f50c6996fd9d360ae5bebdc31ff16cfc7ee1652c4b03a41a1371cea73bbc",
         "06396dde082f660b28ccd93d598144d4be8a60fb9dec381b73015ec9171c2fe8",
+        "78fdbeea9d37cef8b894fe2742066e0001faae2bfe9d4ea1d68d7c01aea3f416",
+        "f21c444d96d8b0e11e5389248d16306197a3acfc2577db69bf6b5cba208703c0",
     },
 }
 
@@ -83,20 +88,38 @@ def tensor_fingerprint(tensors):
     return digest.hexdigest()
 
 
+def determinism_settings():
+    return {
+        "deterministic_algorithms": torch.are_deterministic_algorithms_enabled(),
+        "deterministic_warn_only": torch.is_deterministic_algorithms_warn_only_enabled(),
+        "cudnn_benchmark": torch.backends.cudnn.benchmark,
+        "cudnn_deterministic": torch.backends.cudnn.deterministic,
+        "CUBLAS_WORKSPACE_CONFIG": os.environ.get("CUBLAS_WORKSPACE_CONFIG"),
+    }
+
+
+def enable_strict_determinism(device):
+    workspace = os.environ.get("CUBLAS_WORKSPACE_CONFIG")
+    if device.type == "cuda" and workspace not in {":4096:8", ":16:8"}:
+        raise RuntimeError(
+            "--deterministic on CUDA requires CUBLAS_WORKSPACE_CONFIG=:4096:8 "
+            "or :16:8 in the environment before starting Python."
+        )
+    torch.use_deterministic_algorithms(True, warn_only=False)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+
+
 def diagnostic_runtime(device):
     runtime = {
         "torch": str(torch.__version__),
         "cuda_build": torch.version.cuda,
         "cudnn": torch.backends.cudnn.version(),
         "device": str(device),
-        "deterministic_algorithms": torch.are_deterministic_algorithms_enabled(),
-        "deterministic_warn_only": torch.is_deterministic_algorithms_warn_only_enabled(),
-        "cudnn_benchmark": torch.backends.cudnn.benchmark,
-        "cudnn_deterministic": torch.backends.cudnn.deterministic,
+        **determinism_settings(),
         "cudnn_allow_tf32": torch.backends.cudnn.allow_tf32,
         "matmul_allow_tf32": torch.backends.cuda.matmul.allow_tf32,
         "float32_matmul_precision": torch.get_float32_matmul_precision(),
-        "CUBLAS_WORKSPACE_CONFIG": os.environ.get("CUBLAS_WORKSPACE_CONFIG"),
         "CUDA_VISIBLE_DEVICES": os.environ.get("CUDA_VISIBLE_DEVICES"),
     }
     if device.type == "cuda":
@@ -210,7 +233,7 @@ def prepare_run(root, output_root, settings, resume, output_dir=None):
         policy = current["scheduler"]
         if previous["format_version"] == 4:
             previous_hashes = dict(previous["source_hashes"])
-            for name, hashes in PRE_DIAGNOSTIC_SOURCE_HASHES.items():
+            for name, hashes in COMPATIBLE_SOURCE_HASHES.items():
                 if policy is None or policy["monitor"] == "valid_resized_dice":
                     hashes = hashes | LEGACY_SCHEDULER_SOURCE_HASHES[name]
                 if previous_hashes.get(name) in hashes:
