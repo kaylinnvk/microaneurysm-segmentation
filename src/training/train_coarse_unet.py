@@ -29,9 +29,11 @@ from src.training.coarse_io import (
 
 
 ROOT = Path(__file__).resolve().parents[2]
-SCHEDULER_MONITOR = "valid_resized_dice"
+PLATEAU_POLICIES = {
+    "plateau": ("valid_resized_dice", "max"),
+    "plateau-loss": ("valid_loss", "min"),
+}
 PLATEAU_OPTIONS = {
-    "mode": "max",
     "factor": 0.5,
     "patience": 5,
     "threshold": 0.0,
@@ -231,6 +233,15 @@ def main(args):
         )
         packages.append("albumentationsx")
 
+    scheduler_settings = None
+    if args.scheduler != "none":
+        monitor, mode = PLATEAU_POLICIES[args.scheduler]
+        scheduler_settings = {
+            "name": "ReduceLROnPlateau",
+            "monitor": monitor,
+            "options": {**PLATEAU_OPTIONS, "mode": mode},
+        }
+
     settings = {
         "format_version": 4,
         "seed": int(config["experiment"]["seed"]),
@@ -254,14 +265,7 @@ def main(args):
         ),
         "augmentation": args.augmentation,
         "augmentation_transform": transform.to_dict() if transform is not None else None,
-        "scheduler": (
-            {
-                "name": "ReduceLROnPlateau",
-                "monitor": SCHEDULER_MONITOR,
-                "options": PLATEAU_OPTIONS,
-            }
-            if args.scheduler == "plateau" else None
-        ),
+        "scheduler": scheduler_settings,
         "amp": device.type == "cuda" and not args.no_amp,
         "device": str(device),
         "max_batches": args.max_batches,
@@ -306,9 +310,9 @@ def main(args):
     )
     scheduler = (
         torch.optim.lr_scheduler.ReduceLROnPlateau(
-            optimizer, **settings["scheduler"]["options"]
+            optimizer, **scheduler_settings["options"]
         )
-        if settings["scheduler"] else None
+        if scheduler_settings is not None else None
     )
     scaler = torch.amp.GradScaler(
         "cuda", enabled=settings["amp"]
@@ -384,7 +388,7 @@ def main(args):
             })
 
         if scheduler is not None:
-            scheduler.step(row[settings["scheduler"]["monitor"]])
+            scheduler.step(row[scheduler_settings["monitor"]])
         row["next_learning_rate"] = optimizer.param_groups[0]["lr"]
         better_loss = row["valid_loss"] < best_loss
         better_dice = row["valid_resized_dice"] > best_dice
@@ -418,6 +422,8 @@ def main(args):
             f"{row['train_loss']:.4f}/{row['valid_loss']:.4f}; "
             f"resized valid Dice: "
             f"{row['valid_resized_dice']:.4f}; "
+            f"LR used/next: {row['learning_rate']:.6g}/"
+            f"{row['next_learning_rate']:.6g}; "
             f"skipped: {row['train_skipped_updates']}",
             flush=True,
         )
@@ -448,7 +454,10 @@ def parse_args(argv=None):
         default="none",
     )
     parser.add_argument("--no-amp", action="store_true")
-    parser.add_argument("--scheduler", choices=("none", "plateau"), default="none")
+    parser.add_argument(
+        "--scheduler", choices=("none", *PLATEAU_POLICIES), default="none",
+        help="plateau monitors validation Dice; plateau-loss monitors validation loss",
+    )
     destination = parser.add_mutually_exclusive_group()
     destination.add_argument("--resume", help="Continue a compatible last.pt")
     destination.add_argument(

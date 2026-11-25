@@ -27,6 +27,7 @@ when available, and 50 epochs. Both interventions default to `none`.
 |---|---|
 | `--augmentation geometric` | DDR training only. After resize and padding, apply horizontal flip, vertical flip and random quarter-turn in that order, each with probability 0.5. The rotation draws from 0°, 90°, 180° and 270°. RGB, lesion mask and validity mask share the same pixel permutation. |
 | `--scheduler plateau` | Step ReduceLROnPlateau once after each validation epoch. Maximize pooled resized validation Dice at logit ≥ 0, excluding padding. Any strict increase counts (absolute threshold 0). After 6 consecutive epochs without improvement (patience 5), multiply LR by 0.5, down to 1e-6. Both scheduled runs use this policy. |
+| `--scheduler plateau-loss` | Step ReduceLROnPlateau after validation using the mean validation loss in min mode. Every strict decrease counts (absolute threshold 0). The factor (0.5), patience (5), minimum LR (1e-6), and starting epoch match `plateau`. |
 | `--output-dir DIR` | Create this exact new directory. An existing directory causes an error. Relative paths start at the repository root. |
 
 The loss remains the per-image mean of positive-weighted BCE (weight 100)
@@ -99,6 +100,59 @@ FP32 inference, crops the padding and bilinearly restores sigmoid probabilities
 before thresholding. Use the same evaluator and threshold rule as the reference
 result. The historical table includes metrics from the team's lesion evaluator.
 
+## Follow-up with geometric augmentation and loss scheduling
+
+The original combined run first reduced LR after epoch 7, during its initial
+zero-Dice period. Epoch 1 established the scheduler's best so far, and six
+more epochs without an increase exhausted its patience. Early reductions are
+one hypothesis for the poorer result. Loss can improve while thresholded
+Dice remains zero, so this follow-up changes the monitor to loss and keeps
+the schedule active from epoch 1. Use `best_dice.pt` for all comparisons.
+
+Run the smoke test in the updated AIStation checkout with its CUDA environment
+active. Check that the trainer logs `AMP: True` and both LR values. One epoch
+checks that the policy runs and saves a checkpoint. The local tests cover the
+reduction and resume behavior across multiple epochs.
+
+```bash
+set -e
+python -c 'import albumentations, cv2, torch; assert torch.cuda.is_available(), "CUDA required"; print(torch.__version__, torch.cuda.get_device_name())'
+python -u -m src.training.train_coarse_unet \
+  --epochs 1 --max-batches 8 --batch-size 2 --workers 2 --positive-weight 100 \
+  --augmentation geometric --scheduler plateau-loss \
+  --output-dir outputs/coarse_smoke_geometric_plateau_loss
+python -u -m scripts.evaluate_coarse \
+  --checkpoint outputs/coarse_smoke_geometric_plateau_loss/best_dice.pt \
+  --limit 1 --thresholds 0.5
+```
+
+After the smoke test passes, start the follow-up from fresh weights.
+
+```bash
+python -u -m src.training.train_coarse_unet \
+  --epochs 50 --batch-size 2 --workers 2 --positive-weight 100 \
+  --augmentation geometric --scheduler plateau-loss \
+  --output-dir outputs/coarse_geometric_plateau_loss
+python -u -m scripts.evaluate_coarse \
+  --checkpoint outputs/coarse_geometric_plateau_loss/best_dice.pt \
+  --thresholds 0.5 0.7
+```
+
+Compare the three augmentation runs on DDR validation. Augmentation-only
+measures the effect of adding loss scheduling. The original combined run
+measures the effect of changing the scheduler monitor. Line up the first LR
+drop, LR at the selected checkpoint, and validation loss and Dice curves.
+Compare best resized Dice and original-resolution pooled pixel Dice at the
+shared threshold of 0.5. Report 0.7 separately as a threshold diagnostic.
+
+| Geometric augmentation run | Best resized Dice (epoch) | Original Dice at 0.5 |
+|---|---:|---:|
+| No scheduler | 0.4308 (40) | 0.4313 |
+| Original Dice scheduler | 0.2405 (15) | 0.2426 |
+| Follow-up loss scheduler | Pending | Pending |
+
+These are single-seed comparisons. Keep DDR test and IDRiD out of tuning.
+
 ## Resume training
 
 Keep the whole run directory when moving a run, since a best checkpoint can
@@ -117,8 +171,11 @@ on using the same software and hardware. The trainer checks resolved settings,
 package versions and code/config/manifest hashes before writing into the run.
 If a write was interrupted after saving `last.pt`, resuming republishes that
 epoch's selected best files and history. This also works at the final epoch.
-The total epoch budget can change. Use the historical source snapshot to
-continue an older-format checkpoint. Existing weights still load for evaluation.
+The total epoch budget can change. Checkpoints from the preceding format-4
+trainer on commit `1c0a1f4` retain their recorded `none` or Dice-based
+`plateau` policy when resumed with matching settings. Use the historical
+source snapshot to continue a format-3 checkpoint. Existing weights still load
+for evaluation.
 
 `settings.yaml` and checkpoints record the resolved transform, scheduler,
 seed, Git revision when available and SHA-256 hashes of the snapshotted files.

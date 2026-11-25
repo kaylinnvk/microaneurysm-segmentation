@@ -13,6 +13,20 @@ import torch
 import yaml
 
 
+# Format-4 source fingerprints at 1c0a1f4, for LF and CRLF checkouts.
+# The loss policy addition preserves the legacy training and resume semantics.
+LEGACY_SCHEDULER_SOURCE_HASHES = {
+    "src/training/train_coarse_unet.py": {
+        "500bed27f0271522cb4218b80c6864c47d5fdb51a8c6468e5be473b7243dc7f0",
+        "604e85b8a628f4419e4eabbb6dd27b19a098425afdfccba20b240fd5d55ebbd0",
+    },
+    "src/training/coarse_io.py": {
+        "669828856955ac2004682d3bb7f874835ac3c32e772ef7a841f7ea10f3cab941",
+        "b743b521f6979abf4596f85a19e7190f826c278fce9b6f05e5ed5bd75ca6e7b3",
+    },
+}
+
+
 def seed_all(seed):
     random.seed(seed)
     np.random.seed(seed % (2**32))
@@ -134,6 +148,16 @@ def prepare_run(root, output_root, settings, resume, output_dir=None):
             recorded.pop("epochs", None)
             # Source/config/manifest hashes carry compatibility across commits.
             recorded.pop("git_commit", None)
+
+        policy = current["scheduler"]
+        if previous["format_version"] == 4 and (
+            policy is None or policy["monitor"] == "valid_resized_dice"
+        ):
+            previous_hashes = dict(previous["source_hashes"])
+            for name, hashes in LEGACY_SCHEDULER_SOURCE_HASHES.items():
+                if previous_hashes.get(name) in hashes:
+                    previous_hashes[name] = current["source_hashes"][name]
+            previous["source_hashes"] = previous_hashes
 
         if previous != current:
             raise ValueError(

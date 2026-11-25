@@ -14,6 +14,7 @@ from src.training import train_coarse_unet as trainer
 from src.models.coarse_unet import CoarseUNet
 from src.training.coarse_io import (
     atomic_save,
+    prepare_run,
     restore_rng,
     rng_state,
     seed_all,
@@ -189,6 +190,47 @@ def test_coarse_defaults():
     assert not args.no_amp
 
 
+def test_previous_format_4_checkpoint_keeps_dice_policy(tmp_path):
+    previous_hashes = {
+        "src/training/train_coarse_unet.py": (
+            "500bed27f0271522cb4218b80c6864c47d5fdb51a8c6468e5be473b7243dc7f0"
+        ),
+        "src/training/coarse_io.py": (
+            "669828856955ac2004682d3bb7f874835ac3c32e772ef7a841f7ea10f3cab941"
+        ),
+        "configs/experiment.yaml": "same-config",
+    }
+    old_settings = {
+        "format_version": 4,
+        "epochs": 50,
+        "scheduler": {
+            "name": "ReduceLROnPlateau",
+            "monitor": "valid_resized_dice",
+            "options": {
+                "mode": "max", "factor": 0.5, "patience": 5, "threshold": 0.0,
+                "threshold_mode": "abs", "min_lr": 1e-6,
+            },
+        },
+        "source_hashes": previous_hashes,
+    }
+    current_hashes = {
+        **previous_hashes,
+        "src/training/train_coarse_unet.py": "current-trainer",
+        "src/training/coarse_io.py": "current-io",
+    }
+    current = {**old_settings, "source_hashes": current_hashes}
+    path = tmp_path / "last.pt"
+    state = {"mode": "max", "best": 0.3, "num_bad_epochs": 4}
+    atomic_save(path, {"settings": old_settings, "epoch": 15, "scheduler": state})
+    _, saved = prepare_run(tmp_path, "outputs", current, path)
+    assert saved["settings"] == old_settings
+    assert saved["scheduler"] == state
+
+    current_hashes["configs/experiment.yaml"] = "changed-config"
+    with pytest.raises(ValueError, match="same code and settings"):
+        prepare_run(tmp_path, "outputs", current, path)
+
+
 def test_amp_overflow_skips_update_and_resets_growth_counter():
     model = torch.nn.Conv2d(1, 1, 1)
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4)
@@ -222,15 +264,19 @@ def test_resized_dice_pools_only_valid_pixels():
     assert stats["resized_dice"] == 2 / 5
 
 
-@pytest.mark.parametrize("augmentation", ["none", "geometric"])
-def test_run_resumes_at_plateau(tmp_path, monkeypatch, augmentation):
+@pytest.mark.parametrize(
+    ("augmentation", "policy"),
+    [("none", "none"), ("none", "plateau"), ("geometric", "plateau"),
+     ("geometric", "plateau-loss")],
+)
+def test_run_resumes_at_plateau(tmp_path, monkeypatch, augmentation, policy):
     # One tiny, padded sample per split. Keep logits below zero for a stable
     # validation Dice while AdamW continues to update trainable parameters.
     config = tmp_path / "configs"
     config.mkdir()
     (config / "data.yaml").write_text("preprocessing: {image_size: [8, 8]}")
     (config / "experiment.yaml").write_text(
-        "experiment: {seed: 42}\ntraining: {epochs: 8, learning_rate: 0.0001}\n"
+        "experiment: {seed: 42}\ntraining: {epochs: 9, learning_rate: 0.0001}\n"
         "runtime: {device: cpu, num_workers: 0}\noutput: {directory: outputs}\n"
     )
     manifests = tmp_path / "data/splits/ddr"
@@ -255,7 +301,28 @@ def test_run_resumes_at_plateau(tmp_path, monkeypatch, augmentation):
     monkeypatch.setattr(trainer, "ROOT", tmp_path)
     monkeypatch.setattr(trainer, "CoarseUNet", small_model)
     monkeypatch.setattr(trainer, "fingerprints", lambda root: {})
-    options = ["--scheduler", "plateau", "--augmentation", augmentation]
+    options = ["--scheduler", policy, "--augmentation", augmentation]
+
+    if policy == "plateau-loss":
+        make_loader, run_epoch = trainer.make_loader, trainer.run_epoch
+        epoch_number = 0
+
+        def track_epoch(dataset, settings, epoch, training):
+            nonlocal epoch_number
+            epoch_number = epoch
+            return make_loader(dataset, settings, epoch, training)
+
+        def controlled_validation(model, loader, device, optimizer, scaler, settings):
+            stats = run_epoch(model, loader, device, optimizer, scaler, settings)
+            if optimizer is None:
+                stats["loss"] = 1.0 if epoch_number == 1 else 0.9
+                stats["resized_dice"] = 0.25 if epoch_number == 3 else 0.0
+            return stats
+
+        monkeypatch.setattr(trainer, "make_loader", track_epoch)
+        monkeypatch.setattr(trainer, "run_epoch", controlled_validation)
+
+    best_dice_epoch = 3 if policy == "plateau-loss" else 1
 
     def run(*args):
         trainer.main(trainer.parse_args([*options, *args]))
@@ -274,9 +341,10 @@ def test_run_resumes_at_plateau(tmp_path, monkeypatch, augmentation):
             run("--epochs", "4", "--output-dir", "interrupted")
     assert not (tmp_path / "interrupted/best_dice.pt").exists()
     run("--epochs", "4", "--resume", path)
-    assert load("interrupted", "best_dice.pt")["epoch"] == 1
+    assert load("interrupted", "best_dice.pt")["epoch"] == best_dice_epoch
     with pytest.raises(ValueError, match="same code and settings"):
-        run("--resume", path, "--scheduler", "none")
+        incompatible = "plateau" if policy != "plateau" else "plateau-loss"
+        run("--resume", path, "--scheduler", incompatible)
     if augmentation == "geometric":
         with pytest.raises(ValueError, match="same code and settings"):
             run("--resume", path, "--augmentation", "none")
@@ -289,9 +357,24 @@ def test_run_resumes_at_plateau(tmp_path, monkeypatch, augmentation):
     assert resumed["scaler"] == expected["scaler"]
     torch.testing.assert_close(resumed["optimizer"], expected["optimizer"], rtol=0, atol=0)
     torch.testing.assert_close(resumed["model"], expected["model"], rtol=0, atol=0)
-    assert load("interrupted", "best_dice.pt")["epoch"] == 1
+    assert load("interrupted", "best_dice.pt")["epoch"] == best_dice_epoch
+    if policy == "plateau-loss":
+        assert resumed["settings"]["scheduler"]["monitor"] == "valid_loss"
+        assert resumed["scheduler"]["mode"] == "min"
+        assert resumed["scheduler"]["best"] == 0.9
+        assert load("interrupted", "best.pt")["epoch"] == 2
+    elif policy == "plateau":
+        assert resumed["settings"]["scheduler"]["monitor"] == "valid_resized_dice"
+        assert resumed["scheduler"]["mode"] == "max"
+    else:
+        assert resumed["settings"]["scheduler"] is resumed["scheduler"] is None
+
+    reductions = {"none": 9, "plateau": 7, "plateau-loss": 8}
+    last_initial_epoch = reductions[policy]
+    used = [1e-4] * last_initial_epoch + [5e-5] * (9 - last_initial_epoch)
+    next_rates = used[1:] + [used[-1]]
     for result in (expected, resumed):
         rows = result["history"]
-        assert [row["learning_rate"] for row in rows] == [1e-4] * 7 + [5e-5]
-        assert [row["next_learning_rate"] for row in rows] == [1e-4] * 6 + [5e-5] * 2
+        assert [row["learning_rate"] for row in rows] == used
+        assert [row["next_learning_rate"] for row in rows] == next_rates
         assert all(row["train_optimizer_updates"] == 1 for row in rows)
