@@ -274,7 +274,7 @@ def main(args):
 
     settings = {
         "format_version": 4,
-        "seed": int(config["experiment"]["seed"]),
+        "seed": args.seed if args.seed is not None else int(config["experiment"]["seed"]),
         "epochs": (
             args.epochs if args.epochs is not None
             else int(config["training"]["epochs"])
@@ -501,6 +501,9 @@ def parse_args(argv=None):
     for name in ("epochs", "workers", "max-batches"):
         parser.add_argument(f"--{name}", type=int)
     parser.add_argument(
+        "--seed", type=int, help="Override experiment.seed from configs/experiment.yaml"
+    )
+    parser.add_argument(
         "--batch-size", type=int, default=2, help="Coarse baseline batch size: 2"
     )
 
@@ -539,6 +542,9 @@ def parse_args(argv=None):
 
     if args.workers is not None and args.workers < 0:
         parser.error("workers must be nonnegative")
+
+    if args.seed is not None and not -(2**63) <= args.seed < 2**64:
+        parser.error("seed must be between -2**63 and 2**64 - 1")
 
     if args.diagnostic_batches < 0:
         parser.error("diagnostic-batches must be nonnegative")

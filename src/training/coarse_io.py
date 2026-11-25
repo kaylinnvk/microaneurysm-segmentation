@@ -28,20 +28,24 @@ LEGACY_SCHEDULER_SOURCE_HASHES = {
     },
 }
 
-# Format-4 fingerprints at 626927b and 115d7ff. Both used the same training
-# semantics as the current defaults.
+# Format-4 fingerprints at 626927b, 115d7ff and 2dae028. These versions can
+# resume with matching settings, including the effective seed and policy.
 COMPATIBLE_SOURCE_HASHES = {
     "src/training/train_coarse_unet.py": {
         "50f5746f8c10f9657f5908302566ca98662f6c7d75d09c52dfbf0a54e46c96da",
         "cf7d9a6ccf57c9c4a8e6cc3671222b3cb99e6501a21dd444ed7d569de114bff1",
         "c6d64dd510022e8bc67fbb062bfc3150aba8d227418776886f37f76c9b3e86a0",
         "29dcd39234da5ff69f6e448faafd7e87e1cc6c2714ae88543c5d73554aed7920",
+        "fc89f802fc37c22766a576bae12da4eb7c0334d2574e9407e00f7d2f8918a0f0",
+        "0edc7a91591af77bb0029e9b81a7b90f1fbe792a20e9eb8569b8aae5cbec010c",
     },
     "src/training/coarse_io.py": {
         "3b07f50c6996fd9d360ae5bebdc31ff16cfc7ee1652c4b03a41a1371cea73bbc",
         "06396dde082f660b28ccd93d598144d4be8a60fb9dec381b73015ec9171c2fe8",
         "78fdbeea9d37cef8b894fe2742066e0001faae2bfe9d4ea1d68d7c01aea3f416",
         "f21c444d96d8b0e11e5389248d16306197a3acfc2577db69bf6b5cba208703c0",
+        "af63ac8bab5c3ae0ee138a20e9c1253de1c297408b9e1eb801fcceda1a2f834d",
+        "5f06ca2d329a4d45f818487822e6ef5e26903a10b94f74787eb7e496c2aa6e0a",
     },
 }
 
@@ -225,6 +229,11 @@ def prepare_run(root, output_root, settings, resume, output_dir=None):
 
         previous = dict(saved["settings"])
         current = dict(settings)
+        if previous.get("seed") != current.get("seed"):
+            raise ValueError(
+                f"Resume seed mismatch: checkpoint uses {previous.get('seed')}, "
+                f"but this run resolves to {current.get('seed')}."
+            )
         for recorded in (previous, current):
             recorded.pop("epochs", None)
             # Source/config/manifest hashes carry compatibility across commits.

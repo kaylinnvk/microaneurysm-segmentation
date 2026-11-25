@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
+import yaml
 from PIL import Image
 from torch.utils.data import Dataset
 
@@ -259,6 +260,14 @@ def test_coarse_defaults():
     assert not args.no_amp
     assert args.diagnostic_batches == 0
     assert not args.deterministic
+    assert args.seed is None
+
+
+def test_seed_cli_accepts_zero_and_rejects_values_outside_torch_range():
+    assert trainer.parse_args(["--seed", "0"]).seed == 0
+    for invalid in (-(2**63) - 1, 2**64):
+        with pytest.raises(SystemExit):
+            trainer.parse_args(["--seed", str(invalid)])
 
 
 @pytest.fixture
@@ -326,6 +335,11 @@ def test_tensor_fingerprint_is_stable_and_includes_tensor_metadata():
         "50f5746f8c10f9657f5908302566ca98662f6c7d75d09c52dfbf0a54e46c96da",
         "3b07f50c6996fd9d360ae5bebdc31ff16cfc7ee1652c4b03a41a1371cea73bbc",
     ),
+    (
+        "valid_loss", "min",
+        "fc89f802fc37c22766a576bae12da4eb7c0334d2574e9407e00f7d2f8918a0f0",
+        "af63ac8bab5c3ae0ee138a20e9c1253de1c297408b9e1eb801fcceda1a2f834d",
+    ),
 ])
 def test_previous_format_4_checkpoint_keeps_policy(tmp_path, monitor, mode, trainer_hash, io_hash):
     previous_hashes = {
@@ -336,6 +350,7 @@ def test_previous_format_4_checkpoint_keeps_policy(tmp_path, monitor, mode, trai
     old_settings = {
         "format_version": 4,
         "epochs": 50,
+        "seed": 42,
         "scheduler": {
             "name": "ReduceLROnPlateau",
             "monitor": monitor,
@@ -439,7 +454,7 @@ def test_run_resumes_at_plateau(
     options = ["--scheduler", policy, "--augmentation", augmentation]
     diagnostics = augmentation == "geometric" and policy == "plateau"
     if diagnostics:
-        options.append("--deterministic")
+        options.extend(["--deterministic", "--seed", "123"])
 
     if policy == "plateau-loss":
         make_loader, run_epoch = trainer.make_loader, trainer.run_epoch
@@ -489,9 +504,15 @@ def test_run_resumes_at_plateau(
             run("--resume", path, "--augmentation", "none")
     with pytest.raises(FileExistsError):
         run("--output-dir", "interrupted")
+    with pytest.raises(ValueError, match="Resume seed mismatch"):
+        run("--resume", path, "--seed", "2026")
     run("--resume", path)
 
     expected, resumed = load("complete"), load("interrupted")
+    effective_seed = 123 if diagnostics else 42
+    assert expected["settings"]["seed"] == resumed["settings"]["seed"] == effective_seed
+    run_settings = yaml.safe_load((tmp_path / "complete/settings.yaml").read_text())
+    assert run_settings["seed"] == effective_seed
     assert resumed["scheduler"] == expected["scheduler"]
     assert resumed["scaler"] == expected["scaler"]
     torch.testing.assert_close(resumed["optimizer"], expected["optimizer"], rtol=0, atol=0)
@@ -504,6 +525,7 @@ def test_run_resumes_at_plateau(
         assert len(start["initial_model_sha256"]) == 64
         assert start["runtime"]["device"] == "cpu"
         assert start["deterministic_requested"]
+        assert start["seed"] == effective_seed
         assert expected["settings"]["determinism"]["deterministic_algorithms"]
         for key, value in expected["settings"]["determinism"].items():
             assert start["runtime"][key] == value

@@ -26,6 +26,7 @@ when available, and 50 epochs. Both interventions default to `none`.
 | Option | Behaviour |
 |---|---|
 | `--augmentation geometric` | DDR training only. After resize and padding, apply horizontal flip, vertical flip and random quarter-turn in that order, each with probability 0.5. The rotation draws from 0°, 90°, 180° and 270°. RGB, lesion mask and validity mask share the same pixel permutation. |
+| `--seed N` | Override `experiment.seed` in `configs/experiment.yaml` for model initialization, shuffling and augmentation. The effective seed is saved and must match on resume. |
 | `--scheduler plateau` | Step ReduceLROnPlateau once after each validation epoch. Maximize pooled resized validation Dice at logit ≥ 0, excluding padding. Any strict increase counts (absolute threshold 0). After 6 consecutive epochs without improvement (patience 5), multiply LR by 0.5, down to 1e-6. Both scheduled runs use this policy. |
 | `--scheduler plateau-loss` | Step ReduceLROnPlateau after validation using the mean validation loss in min mode. Every strict decrease counts (absolute threshold 0). The factor (0.5), patience (5), minimum LR (1e-6), and starting epoch match `plateau`. |
 | `--output-dir DIR` | Create this exact new directory. An existing directory causes an error. Relative paths start at the repository root. |
@@ -251,6 +252,117 @@ can take more time and memory and can produce different floating-point results
 from the default implementations. Keep the GPU, software versions, worker
 count and data fixed. If an unsupported operation stops the first run, save
 the traceback before changing AMP or any model operation.
+
+#### AIStation result
+
+Both strict two-epoch runs completed on commit `2dae028c8364c2bec74f060d09fbd9e00a229949`
+with PyTorch 2.5.1, CUDA 12.1, seed 42, CUDA AMP and geometric augmentation.
+The reported `diff` found identical `diagnostics.jsonl` files. This confirms
+repeatability of the recorded quantities in this short check on that
+environment, including initial weights, the five sampled batches per epoch,
+their losses and skip flags, and the epoch summaries. It does not establish
+repeatability for every batch, longer runs or other environments, or explain
+the full Dice gap between the earlier 50-epoch runs.
+
+| Mode | Approx. seconds per training epoch | Peak allocated GPU memory |
+|---|---:|---:|
+| Default | 25 s | 3.22 GiB |
+| Strict deterministic | 82 s | 3.78 GiB |
+
+Strict mode took about 3.3× as long and used 0.56 GiB more peak allocated
+memory in this comparison. Epoch times cover the training pass and exclude
+validation and checkpoint saving.
+
+#### Completed original-resolution validation
+
+Each run's `best_dice.pt` was evaluated on all 149 DDR validation images.
+Both evaluations used threshold 0.5. The pixel evaluator uses `probability > 0.5`
+and the lesion evaluator uses `probability >= 0.5`. The five lesion summaries
+and all five archived `metrics_used.py` files match SHA-256
+`3329c439809207785d68f1db7644696409f9cd83c402622075fbd66cba533174`.
+
+| Run | Selected epoch | Pooled pixel Dice | Lesion sensitivity | Lesion false positives/image |
+|---|---:|---:|---:|---:|
+| `coarse_baseline_fresh` | 38 | 0.4130 | 0.4339 | 4.83 |
+| `coarse_augmentation` | 40 | 0.4313 | 0.5571 | 6.24 |
+| `coarse_scheduler` | 31 | 0.3924 | 0.4319 | 5.79 |
+| `coarse_combined` | 15 | 0.2426 | 0.5994 | 43.72 |
+| `coarse_geometric_plateau_loss` | 49 | 0.4135 | 0.5239 | 5.53 |
+
+Augmentation-only gave the highest pixel Dice and detected more lesions than
+the fresh baseline, with about 1.41 more false positives per image. The
+Dice-scheduled combined run gave the highest lesion sensitivity and the
+largest false-positive burden. The loss-scheduled run landed between
+augmentation-only and the fresh baseline on sensitivity and false positives.
+The scheduler-only run had nearly the same lesion sensitivity as the fresh
+baseline, with more false positives and lower pixel Dice. These single-run
+validation results describe the observed trade-offs. They do not estimate
+seed-to-seed variability or establish a causal effect of scheduling.
+
+#### Paired multi-seed comparison
+
+For the next training comparison, use three paired seeds (42, 123 and 2026).
+For each seed, start a fresh 50-epoch baseline and a fresh 50-epoch geometric
+augmentation run, both with scheduler `none`. Pass the seed with `--seed`.
+Omitting it uses `experiment.seed` from `configs/experiment.yaml`. Each
+run has its own output directory and retains the resolved settings and source
+snapshot.
+
+Use the same pinned trainer commit, DDR splits and data, GPU and software
+environment, strict determinism with `CUBLAS_WORKSPACE_CONFIG=:4096:8`,
+CUDA AMP, two workers, batch size 2, and the existing model, loss and
+optimizer settings for all six runs. Select checkpoints by resized validation
+Dice and evaluate them at original resolution with the same pixel and lesion
+evaluators. Report per-seed results and mean and sample standard deviation
+across seeds, including the paired augmentation-minus-baseline differences.
+Keep DDR test and IDRiD reserved for later evaluation.
+
+Run from the AIStation checkout in one GPU allocation after the seed-override
+commit is available. The commands check the working tree before switching
+from a detached checkout and use the existing `origin` with the AIStation
+SSH key. The smoke test runs up to eight batches per split and verifies the
+saved seed, AMP and determinism settings before the six full runs.
+
+```bash
+set -e
+source ../microaneurysm-segmentation-source/.venv/bin/activate
+git status --short --branch
+test -z "$(git status --porcelain)"
+git switch feature/coarse-unet
+GIT_SSH_COMMAND='ssh -i /124040053/.aistation-ssh/github_aistation -o IdentitiesOnly=yes' \
+  git -c url."git@github.com:".insteadOf=https://github.com/ \
+  pull --ff-only origin feature/coarse-unet
+read -r -p 'Full seed-override commit hash: ' seed_commit
+[[ "$seed_commit" =~ ^[0-9a-f]{40}$ ]]
+git merge-base --is-ancestor "$seed_commit" HEAD
+git switch --detach "$seed_commit"
+test "$(git rev-parse HEAD)" = "$seed_commit"
+test -z "$(git status --porcelain)"
+export CUBLAS_WORKSPACE_CONFIG=:4096:8
+python -c 'import torch; assert torch.cuda.is_available(), "CUDA required"; print(torch.__version__, torch.version.cuda, torch.backends.cudnn.version(), torch.cuda.get_device_name())'
+
+smoke_dir=outputs/coarse_strict_geometric_seed123_smoke
+test ! -e "$smoke_dir"
+python -u -m src.training.train_coarse_unet \
+  --seed 123 --epochs 1 --max-batches 8 --batch-size 2 --workers 2 --positive-weight 100 \
+  --augmentation geometric --scheduler none --deterministic --output-dir "$smoke_dir"
+python -c 'import sys, yaml; from pathlib import Path; s = yaml.safe_load(Path(sys.argv[1]).read_text()); assert s["seed"] == 123 and s["amp"] and s["determinism"]["deterministic_algorithms"] and not s["determinism"]["deterministic_warn_only"], s' "$smoke_dir/settings.yaml"
+
+for seed in 42 123 2026; do
+  for augmentation in none geometric; do
+    test ! -e "outputs/coarse_strict_${augmentation}_seed${seed}"
+  done
+done
+
+for seed in 42 123 2026; do
+  for augmentation in none geometric; do
+    python -u -m src.training.train_coarse_unet \
+      --seed "$seed" --epochs 50 --batch-size 2 --workers 2 --positive-weight 100 \
+      --augmentation "$augmentation" --scheduler none --deterministic \
+      --output-dir "outputs/coarse_strict_${augmentation}_seed${seed}"
+  done
+done
+```
 
 ## Resume training
 
