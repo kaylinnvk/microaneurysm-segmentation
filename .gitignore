@@ -24,6 +24,11 @@
 /mlruns/
 /tensorboard/
 
+# Pytest temporary files and caches
+.pytest-tmp/
+.pytest-tmp-*/
+.pytest_cache/
+
 # Local configuration and secrets
 .env.*
 !.env.example
