@@ -51,15 +51,16 @@ baseline as the reference for the original implementation.
 
 ## AIStation commands
 
-Run these Bash blocks in the AIStation checkout with the project environment
-active. Compare the printed commit with the reviewed GitHub commit. The
-preflight checks the augmentation imports and CUDA availability before the
-smoke test.
+Run these Bash blocks from the AIStation checkout. The SSH pull uses the key
+already configured on AIStation. Compare the printed commit with the reviewed
+GitHub commit. The preflight checks the augmentation imports and CUDA
+availability before the smoke test.
 
 ```bash
 set -e
+source ../microaneurysm-segmentation-source/.venv/bin/activate
 git switch feature/coarse-unet
-git pull --ff-only origin feature/coarse-unet
+git pull --ff-only git@github.com:kaylinnvk/microaneurysm-segmentation.git feature/coarse-unet
 git rev-parse HEAD
 python -c 'import albumentations, cv2, torch; assert torch.cuda.is_available(), "CUDA required for these runs"; print(torch.__version__, torch.cuda.get_device_name())'
 train=(python -u -m src.training.train_coarse_unet --batch-size 2 --workers 2 --positive-weight 100)
@@ -116,6 +117,7 @@ reduction and resume behavior across multiple epochs.
 
 ```bash
 set -e
+source ../microaneurysm-segmentation-source/.venv/bin/activate
 python -c 'import albumentations, cv2, torch; assert torch.cuda.is_available(), "CUDA required"; print(torch.__version__, torch.cuda.get_device_name())'
 python -u -m src.training.train_coarse_unet \
   --epochs 1 --max-batches 8 --batch-size 2 --workers 2 --positive-weight 100 \
@@ -152,6 +154,52 @@ shared threshold of 0.5. Report 0.7 separately as a threshold diagnostic.
 | Follow-up loss scheduler | Pending | Pending |
 
 These are single-seed comparisons. Keep DDR test and IDRiD out of tuning.
+
+## Two-epoch augmentation repeatability check
+
+Run this in Bash from the AIStation checkout. The pull uses the existing SSH
+key. Enter the full diagnostic commit hash when prompted. Both jobs use the
+same GPU in the same session and keep the current CUDA and determinism settings.
+
+```bash
+set -e
+source ../microaneurysm-segmentation-source/.venv/bin/activate
+git switch feature/coarse-unet
+git pull --ff-only git@github.com:kaylinnvk/microaneurysm-segmentation.git feature/coarse-unet
+read -r -p 'Full diagnostic commit hash: ' repeat_commit
+[[ "$repeat_commit" =~ ^[0-9a-f]{40}$ ]]
+git switch --detach "$repeat_commit"
+test "$(git rev-parse HEAD)" = "$repeat_commit"
+git diff --quiet HEAD --
+python -c 'import torch; assert torch.cuda.is_available(), "CUDA required"; print(torch.__version__, torch.cuda.get_device_name())'
+
+for run in a b; do
+  python -u -m src.training.train_coarse_unet \
+    --epochs 2 --batch-size 2 --workers 2 --positive-weight 100 \
+    --augmentation geometric --scheduler none --diagnostic-batches 5 \
+    --output-dir "outputs/coarse_repeat_geometric_$run"
+done
+
+diff -u outputs/coarse_repeat_geometric_a/diagnostics.jsonl \
+        outputs/coarse_repeat_geometric_b/diagnostics.jsonl
+```
+
+Each job starts from fresh weights with seed 42, CUDA AMP, and full training
+and validation splits for both epochs. The first JSON Lines record contains
+the initial model-state SHA-256 and runtime settings. The next records give
+the ordered image IDs and SHA-256 fingerprints of each collated RGB, lesion
+mask and validity mask tensor for the first five training batches per epoch.
+They also contain the batch loss, LR and skip flag. Each epoch record contains
+train and validation loss, resized validation Dice, LR used and next LR,
+and skipped and successful update counts. The logs omit timing metrics and
+output paths so they can be compared directly.
+
+If the logs differ, check runtime and initial weights first, then batch IDs,
+augmented tensors and batch losses in order. Matching input fingerprints with
+different losses moves the investigation to numerical computation and updates.
+Matching logs cover the sampled inputs and aggregate metrics. They do not
+establish bitwise equality of every GPU operation. The logger reads the batches
+already consumed by training and can add elapsed time.
 
 ## Resume training
 

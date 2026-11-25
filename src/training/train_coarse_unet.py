@@ -17,7 +17,9 @@ from src.data_processing.datasets import RetinalDataset
 from src.models.coarse_unet import CoarseUNet
 from src.training.coarse_loss import masked_loss
 from src.training.coarse_io import (
+    append_diagnostic,
     atomic_save,
+    diagnostic_runtime,
     fingerprints,
     git_revision,
     prepare_run,
@@ -25,6 +27,7 @@ from src.training.coarse_io import (
     restore_rng,
     rng_state,
     seed_all,
+    tensor_fingerprint,
 )
 
 
@@ -79,7 +82,10 @@ def make_loader(dataset, settings, epoch, training):
     return DataLoader(dataset, **options)
 
 
-def run_epoch(model, loader, device, optimizer, scaler, settings):
+def run_epoch(
+    model, loader, device, optimizer, scaler, settings, *,
+    diagnostic_path=None, diagnostic_batches=0, epoch=None,
+):
     training = optimizer is not None
     model.train(training)
 
@@ -102,11 +108,17 @@ def run_epoch(model, loader, device, optimizer, scaler, settings):
     )
     iterator = iter(loader)
 
-    for _ in tqdm(
-        range(batches),
+    for batch_index in tqdm(
+        range(1, batches + 1),
         desc="Train" if training else "Valid",
     ):
         batch = next(iterator)
+        log_batch = (
+            training and diagnostic_path is not None
+            and batch_index <= diagnostic_batches
+        )
+        if log_batch:
+            skipped_before = skipped
         image, target, valid = [
             batch[key].to(device, non_blocking=True)
             for key in ("image", "mask", "valid_mask")
@@ -167,6 +179,20 @@ def run_epoch(model, loader, device, optimizer, scaler, settings):
                     raise RuntimeError(
                         "Non-finite gradients without AMP."
                     )
+
+        if log_batch:
+            # Inspect the collated CPU batch already consumed by training.
+            append_diagnostic(
+                diagnostic_path, event="train_batch", epoch=epoch,
+                batch=batch_index, image_ids=list(batch["image_id"]),
+                sha256={
+                    key: tensor_fingerprint({key: batch[key]})
+                    for key in ("image", "mask", "valid_mask")
+                },
+                learning_rate=optimizer.param_groups[0]["lr"],
+                loss=loss.detach().item(),
+                skipped_update=skipped > skipped_before,
+            )
 
         with torch.no_grad():
             # Resized pixel Dice at probability >= 0.5.
@@ -346,6 +372,19 @@ def main(args):
         restore_rng(saved["rng_state"])
         publish_epoch(directory, saved)
 
+    diagnostic_path = None
+    if args.diagnostic_batches:
+        diagnostic_path = directory / "diagnostics.jsonl"
+        append_diagnostic(
+            diagnostic_path, event="start", start_epoch=start,
+            git_commit=settings["git_commit"], seed=settings["seed"],
+            batch_size=settings["batch_size"], workers=settings["workers"],
+            amp=settings["amp"], augmentation=settings["augmentation"],
+            scheduler=scheduler_settings, diagnostic_batches=args.diagnostic_batches,
+            initial_model_sha256=tensor_fingerprint(model.state_dict()),
+            runtime=diagnostic_runtime(device),
+        )
+
     print(
         f"Device: {device}; AMP: {settings['amp']}; "
         f"outputs: {directory}",
@@ -381,6 +420,9 @@ def main(args):
                 optimizer if split == "train" else None,
                 scaler,
                 settings,
+                diagnostic_path=diagnostic_path,
+                diagnostic_batches=args.diagnostic_batches,
+                epoch=epoch,
             )
             row.update({
                 f"{split}_{key}": value
@@ -416,6 +458,16 @@ def main(args):
 
         atomic_save(directory / "last.pt", payload)
         publish_epoch(directory, payload)
+
+        if diagnostic_path is not None:
+            append_diagnostic(
+                diagnostic_path, event="epoch", epoch=epoch,
+                **{key: row[key] for key in (
+                    "learning_rate", "next_learning_rate", "train_loss",
+                    "valid_loss", "valid_resized_dice", "train_skipped_updates",
+                    "train_optimizer_updates",
+                )},
+            )
 
         print(
             f"Loss train/valid: "
@@ -455,6 +507,10 @@ def parse_args(argv=None):
     )
     parser.add_argument("--no-amp", action="store_true")
     parser.add_argument(
+        "--diagnostic-batches", type=int, default=0, metavar="N",
+        help="Log initial state, runtime and the first N training batches per epoch (0 disables)",
+    )
+    parser.add_argument(
         "--scheduler", choices=("none", *PLATEAU_POLICIES), default="none",
         help="plateau monitors validation Dice; plateau-loss monitors validation loss",
     )
@@ -472,6 +528,9 @@ def parse_args(argv=None):
 
     if args.workers is not None and args.workers < 0:
         parser.error("workers must be nonnegative")
+
+    if args.diagnostic_batches < 0:
+        parser.error("diagnostic-batches must be nonnegative")
 
     if (
         not math.isfinite(args.positive_weight)

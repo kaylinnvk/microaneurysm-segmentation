@@ -1,6 +1,7 @@
 """Coarse training checks using synthetic data and temporary files."""
 
 import csv
+import json
 import tempfile
 from pathlib import Path
 
@@ -10,6 +11,7 @@ import torch
 from PIL import Image
 from torch.utils.data import Dataset
 
+from src.data_processing.augmentation import get_augmentation
 from src.training import train_coarse_unet as trainer
 from src.models.coarse_unet import CoarseUNet
 from src.training.coarse_io import (
@@ -18,6 +20,7 @@ from src.training.coarse_io import (
     restore_rng,
     rng_state,
     seed_all,
+    tensor_fingerprint,
 )
 from src.training.coarse_loss import masked_loss
 from src.training.train_coarse_unet import make_loader
@@ -161,6 +164,70 @@ class IndexDataset(Dataset):
         return index
 
 
+class AugmentedBatchDataset(Dataset):
+    def __init__(self):
+        self.transform = get_augmentation("train", photometric=False)
+
+    def __len__(self):
+        return 6
+
+    def __getitem__(self, index):
+        image = np.arange(16, dtype=np.uint8).reshape(4, 4) + index
+        targets = self.transform(
+            image=np.stack((image, image, image), axis=-1),
+            mask=(image > 5).astype(np.uint8),
+            valid_mask=(image > 1).astype(np.uint8),
+        )
+        return {
+            "image_id": str(index),
+            "image": torch.from_numpy(targets["image"].transpose(2, 0, 1).copy()).float(),
+            "mask": torch.from_numpy(targets["mask"][None].copy()).float(),
+            "valid_mask": torch.from_numpy(targets["valid_mask"][None].copy()).float(),
+        }
+
+
+def test_diagnostics_do_not_change_two_worker_batch_stream(tmp_path):
+    settings = {
+        "seed": 42, "batch_size": 2, "workers": 2, "device": "cpu",
+        "amp": False, "positive_weight": 100, "max_batches": None,
+    }
+    device = torch.device("cpu")
+    keys = ("image", "mask", "valid_mask")
+
+    def run(path):
+        seed_all(42)
+        model = torch.nn.Conv2d(3, 1, 1)
+        optimizer = torch.optim.AdamW(model.parameters())
+        scaler = torch.amp.GradScaler("cpu", enabled=False)
+        loader = make_loader(AugmentedBatchDataset(), settings, 1, training=True)
+        batches = []
+
+        class ObserveLoader:
+            def __len__(self):
+                return len(loader)
+
+            def __iter__(self):
+                for batch in loader:
+                    batches.append((batch["image_id"], {
+                        key: tensor_fingerprint({key: batch[key]}) for key in keys
+                    }))
+                    yield batch
+
+        trainer.run_epoch(
+            model, ObserveLoader(), device, optimizer, scaler, settings,
+            diagnostic_path=path, diagnostic_batches=2, epoch=1,
+        )
+        return batches, model.state_dict()
+
+    path = tmp_path / "diagnostics.jsonl"
+    control, expected_weights = run(None)
+    observed, actual_weights = run(path)
+    assert control == observed and len(observed) == 3
+    torch.testing.assert_close(actual_weights, expected_weights, rtol=0, atol=0)
+    records = [json.loads(line) for line in path.read_text().splitlines()]
+    assert [(row["image_ids"], row["sha256"]) for row in records] == control[:2]
+
+
 def test_epoch_order_is_repeatable_after_restart():
     settings = {
         "seed": 42,
@@ -188,16 +255,35 @@ def test_coarse_defaults():
     assert (args.augmentation, args.scheduler, args.batch_size) == ("none", "none", 2)
     assert args.positive_weight == 100
     assert not args.no_amp
+    assert args.diagnostic_batches == 0
 
 
-def test_previous_format_4_checkpoint_keeps_dice_policy(tmp_path):
+def test_tensor_fingerprint_is_stable_and_includes_tensor_metadata():
+    values = torch.arange(6).reshape(2, 3).T
+    baseline = tensor_fingerprint({"values": values, "count": torch.tensor(1)})
+    assert baseline == tensor_fingerprint({
+        "count": torch.tensor(1), "values": values.contiguous(),
+    })
+    for changed in (values + 1, values.reshape(2, 3), values.float()):
+        assert baseline != tensor_fingerprint({"values": changed, "count": torch.tensor(1)})
+
+
+@pytest.mark.parametrize(("monitor", "mode", "trainer_hash", "io_hash"), [
+    (
+        "valid_resized_dice", "max",
+        "500bed27f0271522cb4218b80c6864c47d5fdb51a8c6468e5be473b7243dc7f0",
+        "669828856955ac2004682d3bb7f874835ac3c32e772ef7a841f7ea10f3cab941",
+    ),
+    (
+        "valid_loss", "min",
+        "50f5746f8c10f9657f5908302566ca98662f6c7d75d09c52dfbf0a54e46c96da",
+        "3b07f50c6996fd9d360ae5bebdc31ff16cfc7ee1652c4b03a41a1371cea73bbc",
+    ),
+])
+def test_previous_format_4_checkpoint_keeps_policy(tmp_path, monitor, mode, trainer_hash, io_hash):
     previous_hashes = {
-        "src/training/train_coarse_unet.py": (
-            "500bed27f0271522cb4218b80c6864c47d5fdb51a8c6468e5be473b7243dc7f0"
-        ),
-        "src/training/coarse_io.py": (
-            "669828856955ac2004682d3bb7f874835ac3c32e772ef7a841f7ea10f3cab941"
-        ),
+        "src/training/train_coarse_unet.py": trainer_hash,
+        "src/training/coarse_io.py": io_hash,
         "configs/experiment.yaml": "same-config",
     }
     old_settings = {
@@ -205,9 +291,9 @@ def test_previous_format_4_checkpoint_keeps_dice_policy(tmp_path):
         "epochs": 50,
         "scheduler": {
             "name": "ReduceLROnPlateau",
-            "monitor": "valid_resized_dice",
+            "monitor": monitor,
             "options": {
-                "mode": "max", "factor": 0.5, "patience": 5, "threshold": 0.0,
+                "mode": mode, "factor": 0.5, "patience": 5, "threshold": 0.0,
                 "threshold_mode": "abs", "min_lr": 1e-6,
             },
         },
@@ -220,7 +306,7 @@ def test_previous_format_4_checkpoint_keeps_dice_policy(tmp_path):
     }
     current = {**old_settings, "source_hashes": current_hashes}
     path = tmp_path / "last.pt"
-    state = {"mode": "max", "best": 0.3, "num_bad_epochs": 4}
+    state = {"mode": mode, "best": 0.3, "num_bad_epochs": 4}
     atomic_save(path, {"settings": old_settings, "epoch": 15, "scheduler": state})
     _, saved = prepare_run(tmp_path, "outputs", current, path)
     assert saved["settings"] == old_settings
@@ -312,8 +398,8 @@ def test_run_resumes_at_plateau(tmp_path, monkeypatch, augmentation, policy):
             epoch_number = epoch
             return make_loader(dataset, settings, epoch, training)
 
-        def controlled_validation(model, loader, device, optimizer, scaler, settings):
-            stats = run_epoch(model, loader, device, optimizer, scaler, settings)
+        def controlled_validation(model, loader, device, optimizer, scaler, settings, **kwargs):
+            stats = run_epoch(model, loader, device, optimizer, scaler, settings, **kwargs)
             if optimizer is None:
                 stats["loss"] = 1.0 if epoch_number == 1 else 0.9
                 stats["resized_dice"] = 0.25 if epoch_number == 3 else 0.0
@@ -330,7 +416,9 @@ def test_run_resumes_at_plateau(tmp_path, monkeypatch, augmentation, policy):
     def load(run_name, filename="last.pt"):
         return torch.load(tmp_path / run_name / filename, weights_only=False)
 
-    run("--output-dir", "complete")
+    diagnostics = augmentation == "geometric" and policy == "plateau"
+    diagnostic_args = ["--diagnostic-batches", "1"] if diagnostics else []
+    run("--output-dir", "complete", *diagnostic_args)
     path = str(tmp_path / "interrupted/last.pt")
     with monkeypatch.context() as patch:
         def interrupt_publish(directory, saved):
@@ -357,6 +445,27 @@ def test_run_resumes_at_plateau(tmp_path, monkeypatch, augmentation, policy):
     assert resumed["scaler"] == expected["scaler"]
     torch.testing.assert_close(resumed["optimizer"], expected["optimizer"], rtol=0, atol=0)
     torch.testing.assert_close(resumed["model"], expected["model"], rtol=0, atol=0)
+    assert not (tmp_path / "interrupted/diagnostics.jsonl").exists()
+    if diagnostics:
+        with (tmp_path / "complete/diagnostics.jsonl").open(encoding="utf-8") as handle:
+            start, first_batch, first_epoch, *remaining = map(json.loads, handle)
+        assert start["event"] == "start"
+        assert len(start["initial_model_sha256"]) == 64
+        assert start["runtime"]["device"] == "cpu"
+        assert "deterministic_algorithms" in start["runtime"]
+        assert first_batch["image_ids"] == ["train"]
+        assert set(first_batch["sha256"]) == {"image", "mask", "valid_mask"}
+        assert first_batch["epoch"] == first_batch["batch"] == 1
+        assert first_batch["skipped_update"] is False
+        assert first_batch["loss"] == first_epoch["train_loss"]
+        assert first_epoch["learning_rate"] == first_epoch["next_learning_rate"] == 1e-4
+        assert len(remaining) == 16
+        before, after = expected["rng_state"], resumed["rng_state"]
+        assert before["python"] == after["python"]
+        assert before["numpy"][0] == after["numpy"][0]
+        np.testing.assert_array_equal(before["numpy"][1], after["numpy"][1])
+        assert before["numpy"][2:] == after["numpy"][2:]
+        assert torch.equal(before["cpu"], after["cpu"])
     assert load("interrupted", "best_dice.pt")["epoch"] == best_dice_epoch
     if policy == "plateau-loss":
         assert resumed["settings"]["scheduler"]["monitor"] == "valid_loss"
