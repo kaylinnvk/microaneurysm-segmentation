@@ -6,6 +6,7 @@ from collections.abc import Sequence
 import torch
 
 from src.data_processing.patches import extract_patch
+from src.selection.features import FEATURE_NAMES, extract_patch_features, feature_matrix
 
 
 Coordinate = tuple[int, int]
@@ -121,3 +122,62 @@ def select_uncertainty(
         budget,
         score_fn=entropy_score,
     )
+
+
+class LearnedBenefitSelector:
+    """Callable top-K selector backed by the benefit MLP."""
+
+    def __init__(
+        self,
+        model,
+        scaler,
+        feature_names=FEATURE_NAMES,
+        threshold: float = 0.5,
+        percentile: float = 90.0,
+    ):
+        self.model = model
+        self.scaler = scaler
+        self.feature_names = tuple(feature_names)
+        self.threshold = threshold
+        self.percentile = percentile
+
+        if tuple(FEATURE_NAMES) != self.feature_names:
+            raise ValueError("Feature names must match FEATURE_NAMES")
+        if not 0 <= threshold <= 1:
+            raise ValueError("threshold must be between 0 and 1")
+        if not 0 <= percentile <= 100:
+            raise ValueError("percentile must be between 0 and 100")
+
+    @torch.no_grad()
+    def __call__(
+        self,
+        probabilities: torch.Tensor,
+        coordinates: Sequence[Coordinate],
+        patch_size: int,
+        budget: int,
+    ) -> list[Coordinate]:
+        _validate(probabilities, coordinates, patch_size, budget)
+
+        if budget == 0:
+            return []
+
+        records = extract_patch_features(
+            probabilities=probabilities,
+            coordinates=coordinates,
+            patch_size=patch_size,
+            threshold=self.threshold,
+            percentile=self.percentile,
+        )
+        features = feature_matrix(records)
+        standardized = self.scaler.transform(features)
+        self.model.eval()
+        scores = self.model(standardized).detach().cpu()
+
+        ranked = sorted(
+            range(len(coordinates)),
+            key=lambda i: (-float(scores[i].item()), i),
+        )
+        return [
+            coordinates[i]
+            for i in ranked[:min(budget, len(coordinates))]
+        ]
