@@ -1,0 +1,142 @@
+{
+  "timestamp_utc": "2026-11-25T07:59:44.115070+00:00",
+  "checkpoint": {
+    "path": "/124040088/patch-unet-code/outputs/patch_unet_baseline_50ep_optimized_v1/best.pt",
+    "sha256": "e143ce201aed5e7d873e661f5b35dcfc49219315f7c6c90555e76b5363cd6fb3",
+    "epoch": 40,
+    "architecture": {
+      "in_channels": 3,
+      "out_channels": 1,
+      "channels": [
+        16,
+        32,
+        64,
+        128
+      ],
+      "norm_groups": 8
+    },
+    "training_config": {
+      "epochs": 50,
+      "batch_size": 8,
+      "learning_rate": 0.0001,
+      "weight_decay": 0.0001,
+      "seed": 42,
+      "patch_size": 256,
+      "stride": 128,
+      "patches_per_image": 32,
+      "positive_fraction": 0.5,
+      "bce_weight": 1.0,
+      "dice_weight": 1.0,
+      "positive_weight": 1.0,
+      "threshold": 0.5,
+      "patch_validation_samples": 8192,
+      "patch_validation_every": 5,
+      "full_validation_every": 5,
+      "channels": [
+        16,
+        32,
+        64,
+        128
+      ],
+      "norm_groups": 8,
+      "device": "cuda",
+      "workers": 2,
+      "output_dir": "outputs/patch_unet_baseline_50ep_optimized_v1",
+      "resume": "outputs/patch_unet_baseline_50ep/latest.pt",
+      "best_checkpoint": "outputs/patch_unet_baseline_50ep/best.pt",
+      "patch_cache": false,
+      "allow_missing_rng": false
+    }
+  },
+  "historical_validation_report": "/124040088/patch-unet-code/outputs/patch_unet_valid_region_fov_v2/report.json",
+  "manifest_provenance": {
+    "train": {
+      "images": 383,
+      "identical_parsed_rows": true,
+      "historical_checkout": {
+        "path": "/124040088/patch-unet-code/data/splits/ddr/train.csv",
+        "sha256": "ce93a8ad97c53528bf4d6bdab6fa4e8e256dde82f16a0a2b711d43dd2a328786"
+      },
+      "current_checkout": {
+        "path": "/124040088/microaneurysm-paperpatch/data/splits/ddr/train.csv",
+        "sha256": "7576ea2a3d0d67ac5eb0d2444b85c2aad617d3ea534bf0110a461deda5b4d645"
+      }
+    },
+    "valid": {
+      "images": 149,
+      "identical_parsed_rows": true,
+      "historical_checkout": {
+        "path": "/124040088/patch-unet-code/data/splits/ddr/valid.csv",
+        "sha256": "81edc8fd5d5585cb80adff1e13d8affb89a780cb363531872b1c90b88126e39f"
+      },
+      "current_checkout": {
+        "path": "/124040088/microaneurysm-paperpatch/data/splits/ddr/valid.csv",
+        "sha256": "f356c4d1e488faf138d99199386d6b614c898fc1f59e4e9f45112b55d4524343"
+      }
+    }
+  },
+  "input": {
+    "dataset": "DDR",
+    "split": "valid",
+    "image_id": "007-2846-100",
+    "height_width": [
+      1824,
+      2736
+    ],
+    "patch_size": 256,
+    "stride": 128,
+    "batch_size": 8,
+    "patch_count": 294,
+    "dtype": "torch.float32"
+  },
+  "environment": {
+    "device": "cuda:0",
+    "gpu": "NVIDIA TITAN RTX",
+    "gpu_total_bytes": 25190727680,
+    "gpu_snapshot_before": "name, driver_version, memory.total [MiB], memory.used [MiB], utilization.gpu [%]\nNVIDIA TITAN RTX, 570.124.04, 24576 MiB, 3 MiB, 0 %\n",
+    "peak_torch_allocated_bytes": 239838208,
+    "python": "3.11.18 (main, Oct 26 2026, 18:19:35) [GCC 14.3.0]",
+    "interpreter": "/124040088/miniconda3/envs/patch-unet/bin/python",
+    "pytorch": "2.5.1+cu124",
+    "pytorch_cuda": "12.4",
+    "cudnn": 90100,
+    "torch_cpu_threads": 2,
+    "platform": "Linux-5.15.0-60-generic-x86_64-with-glibc2.35",
+    "git_head": "90b7dce77953505a9148673a2730ebf3af313359"
+  },
+  "method": "src.evaluation.benchmark.benchmark_inference, reference streaming reconstruction, FP32 without AMP. Warmup and synchronization on CUDA. Full-image timing starts from an already loaded RGB tensor.",
+  "results": {
+    "model_only_per_patch_latency": {
+      "mean_ms": 0.8891473143744808,
+      "patches_per_second": 1124.673025305716,
+      "processed_patches": 2940,
+      "elapsed_ms": 2614.0931042609736
+    },
+    "model_only_batch_latency_by_size": {
+      "6": {
+        "mean_ms": 5.571275309193879,
+        "p50_ms": 5.571180488914251,
+        "p95_ms": 5.584608484059572,
+        "samples": 10
+      },
+      "8": {
+        "mean_ms": 7.106612086580652,
+        "p50_ms": 7.102730975020677,
+        "p95_ms": 7.151129801059142,
+        "samples": 360
+      }
+    },
+    "full_image_pipeline_latency": {
+      "mean_ms": 430.6878273957409,
+      "p50_ms": 430.6202144944109,
+      "p95_ms": 444.91925947368145,
+      "samples": 10,
+      "patches_per_second": 682.6289978468692,
+      "processed_patches": 2940,
+      "elapsed_ms": 4306.878273957409
+    },
+    "warmup": 3,
+    "repeats": 10,
+    "note": "Model-only reports measured forward latency per patch and per batch with transfer excluded; full-image includes extraction, transfer, inference, and merging."
+  }
+}
