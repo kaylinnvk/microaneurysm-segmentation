@@ -92,12 +92,12 @@ def calculate_patch_benefit(
     coordinates are recorded only for traceability.
     """
     if not isinstance(lambda_fp, (int, float)):
-        raise ValueError("lambda_fp must be a real number")
+        raise TypeError("lambda_fp must be a real number")
     if lambda_fp < 0 or not torch.isfinite(torch.tensor(float(lambda_fp))).item():
         raise ValueError("lambda_fp must be finite and nonnegative")
     x, y = coordinate
     if not isinstance(x, int) or not isinstance(y, int):
-        raise ValueError("coordinate must be an integer (x,y) pair")
+        raise TypeError("coordinate must be an integer (x,y) pair")
 
     coarse = _validate_patch_map(coarse_probabilities, "coarse probabilities")
     refined = _validate_patch_map(
@@ -158,7 +158,7 @@ def calculate_patch_benefit_grid(
     if patch_size <= 0:
         raise ValueError("patch_size must be positive")
     if not isinstance(lambda_fp, (int, float)):
-        raise ValueError("lambda_fp must be a real number")
+        raise TypeError("lambda_fp must be a real number")
     if lambda_fp < 0 or not torch.isfinite(torch.tensor(float(lambda_fp))).item():
         raise ValueError("lambda_fp must be finite and nonnegative")
     if len(set(coordinates)) != len(coordinates):

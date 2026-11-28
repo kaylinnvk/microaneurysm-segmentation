@@ -12,13 +12,13 @@ def test_selector_training_is_deterministic():
     features = torch.randn(40, 7)
     targets = features[:, 0]
 
-    args = dict(
-        hidden_sizes=(8,),
-        epochs=5,
-        patience=3,
-        batch_size=8,
-        seed=42,
-    )
+    args = {
+        "hidden_sizes": (8,),
+        "epochs": 5,
+        "patience": 3,
+        "batch_size": 8,
+        "seed": 42,
+    }
     model_a, scaler_a, history_a = train_selector(
         features,
         targets,
@@ -26,7 +26,7 @@ def test_selector_training_is_deterministic():
         np.arange(30, 40),
         **args,
     )
-    model_b, scaler_b, history_b = train_selector(
+    _model_b, scaler_b, history_b = train_selector(
         features,
         targets,
         np.arange(0, 30),

@@ -10,7 +10,6 @@ from dataclasses import dataclass
 
 import torch
 
-
 FEATURE_NAMES = (
     "prob_max",
     "prob_mean",
@@ -69,8 +68,7 @@ def binary_entropy(probabilities: torch.Tensor) -> torch.Tensor:
     probabilities = validate_probability_map(probabilities)
     eps = torch.finfo(probabilities.dtype).eps
     clipped = probabilities.clamp(eps, 1 - eps)
-    return -(clipped * torch.log(clipped)
-             + (1 - clipped) * torch.log1p(-clipped))
+    return -(clipped * torch.log(clipped) + (1 - clipped) * torch.log1p(-clipped))
 
 
 def extract_patch_features(
@@ -121,31 +119,31 @@ def extract_patch_features(
         ):
             raise ValueError("Candidate patch is outside the probability map")
 
-        region = probabilities[
-            0, y:y + patch_size, x:x + patch_size
-        ]
-        entropy_region = entropy[
-            0, y:y + patch_size, x:x + patch_size
-        ]
+        region = probabilities[0, y : y + patch_size, x : x + patch_size]
+        entropy_region = entropy[0, y : y + patch_size, x : x + patch_size]
 
-        values = torch.stack((
-            region.max(),
-            region.mean(),
-            region.std(unbiased=False),
-            torch.quantile(region.flatten(), percentile / 100.0),
-            (region > threshold).to(region.dtype).mean(),
-            entropy_region.mean(),
-            entropy_region.max(),
-        ))
+        values = torch.stack(
+            (
+                region.max(),
+                region.mean(),
+                region.std(unbiased=False),
+                torch.quantile(region.flatten(), percentile / 100.0),
+                (region > threshold).to(region.dtype).mean(),
+                entropy_region.mean(),
+                entropy_region.max(),
+            )
+        )
 
         if not torch.isfinite(values).all().item():
             raise ValueError("Extracted features must contain only finite values")
 
-        records.append(PatchFeatures(
-            coordinate=(x, y),
-            feature_names=FEATURE_NAMES,
-            values=values,
-        ))
+        records.append(
+            PatchFeatures(
+                coordinate=(x, y),
+                feature_names=FEATURE_NAMES,
+                values=values,
+            )
+        )
 
     return records
 

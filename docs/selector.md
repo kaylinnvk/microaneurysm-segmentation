@@ -55,13 +55,63 @@ global image metric.
 
 ### Leakage policy
 
-Training benefit targets must use DDR development data and, ideally,
-held-out or out-of-fold predictions from segmentation models. The coarse and
-patch U-Net used to create training targets must not have been trained or
-selected on the same held-out images.
+Training benefit targets must use DDR development data and out-of-fold
+predictions from segmentation models. For each target image, neither the
+coarse nor Patch U-Net used to generate its prediction may have been trained
+on that image or used it for checkpoint/epoch selection.
 
 DDR test annotations and all IDRiD annotations are evaluation-only. They
 must not train the MLP, select hyperparameters, or tune thresholds.
+
+`scripts/generate_selector_targets.py` enforces image-level exclusion using
+the fold manifest's declared training and checkpoint-selection image IDs.
+Those declarations must come from trusted training records; the script cannot
+independently prove how an externally supplied checkpoint was trained.
+
+The fold manifest also assigns target images to selector train and validation
+sets. All patches from an image stay together, avoiding image-level leakage
+between those two sets.
+
+Example manifest structure:
+
+```json
+{
+  "selector_train_image_ids": ["ddr-id-001"],
+  "selector_valid_image_ids": ["ddr-id-002"],
+  "folds": [
+    {
+      "name": "fold-0",
+      "image_ids": ["ddr-id-001", "ddr-id-002"],
+      "coarse_checkpoint": "fold-0/coarse.pt",
+      "patch_checkpoint": "fold-0/patch.pt",
+      "coarse_training_image_ids": ["ddr-id-003"],
+      "coarse_selection_image_ids": [],
+      "patch_training_image_ids": ["ddr-id-004"],
+      "patch_selection_image_ids": []
+    }
+  ]
+}
+```
+
+In a real manifest, every DDR train image used as a target must appear
+exactly once in the fold assignments, and each target ID must be absent from
+both model training and checkpoint-selection IDs for its assigned fold.
+The example IDs above are placeholders, not actual project data.
+
+Generate the reusable target file:
+
+```powershell
+python scripts/generate_selector_targets.py `
+  --fold-manifest PATH\TO\oof_folds.json `
+  --output outputs\selector\benefits_ddr_train.npz `
+  --device auto `
+  --patch-batch-size 8
+```
+
+This writes an NPZ containing features, benefit labels, image-level train and
+validation masks, image IDs, coordinates, fold IDs, and feature names. A
+sidecar JSON records the manifest hash and checkpoint hashes. Existing output
+files are not overwritten.
 
 ## MLP training
 
@@ -142,9 +192,9 @@ Implemented and tested:
 
 Pending real project data:
 
-- Coarse U-Net and Patch U-Net checkpoints
 - Raw DDR/IDRiD data
-- Held-out or out-of-fold benefit labels
+- Coarse and Patch U-Net out-of-fold checkpoints plus trusted provenance
+- Generated out-of-fold benefit labels
 - Actual trained MLP checkpoint
 - DDR test and IDRiD generalization experiments
 

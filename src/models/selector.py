@@ -1,7 +1,8 @@
 """Lightweight MLP that predicts expected refinement benefit."""
 
+from collections.abc import Sequence
+from itertools import pairwise
 from pathlib import Path
-from typing import Sequence
 
 import torch
 from torch import nn
@@ -26,7 +27,7 @@ class BenefitMLP(nn.Module):
 
         widths = (input_size, *hidden_sizes)
         layers = []
-        for input_width, output_width in zip(widths[:-1], widths[1:]):
+        for input_width, output_width in pairwise(widths):
             layers.extend((
                 nn.Linear(input_width, output_width),
                 nn.ReLU(),

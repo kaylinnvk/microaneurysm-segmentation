@@ -8,7 +8,6 @@ import torch
 from src.data_processing.patches import extract_patch
 from src.selection.features import FEATURE_NAMES, extract_patch_features, feature_matrix
 
-
 Coordinate = tuple[int, int]
 
 
@@ -73,10 +72,7 @@ def _select_by_score(
         key=lambda i: scores[i],
         reverse=True,
     )
-    return [
-        coordinates[i]
-        for i in ranked_indices[:budget]
-    ]
+    return [coordinates[i] for i in ranked_indices[:budget]]
 
 
 def select_probability(
@@ -107,12 +103,12 @@ def select_uncertainty(
     This measures uncertainty in the coarse predictions,
     not the expected benefit of high-resolution refinement.
     """
+
     def entropy_score(p):
         # Avoid log(0) without changing the caller's tensor.
         eps = torch.finfo(p.dtype).eps
         q = p.clamp(eps, 1 - eps)
-        entropy = -(q * torch.log(q)
-                    + (1 - q) * torch.log1p(-q))
+        entropy = -(q * torch.log(q) + (1 - q) * torch.log1p(-q))
         return entropy.mean()
 
     return _select_by_score(
@@ -177,7 +173,4 @@ class LearnedBenefitSelector:
             range(len(coordinates)),
             key=lambda i: (-float(scores[i].item()), i),
         )
-        return [
-            coordinates[i]
-            for i in ranked[:min(budget, len(coordinates))]
-        ]
+        return [coordinates[i] for i in ranked[: min(budget, len(coordinates))]]
