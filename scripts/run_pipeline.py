@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import random
 import time
@@ -39,6 +40,16 @@ SELECTORS = {
     "uncertainty": select_uncertainty,
     "random": select_random,
 }
+RANDOM_SEED_DERIVATION = "sha256(experiment_seed + '\\0' + image_id), first 8 bytes big-endian"
+
+
+class RunFailedError(RuntimeError):
+    """Expose a created run directory when a later write or inference step fails."""
+
+    def __init__(self, output_dir: Path, cause: Exception):
+        super().__init__(str(cause))
+        self.output_dir = output_dir
+        self.cause = cause
 
 
 def _read_checkpoint(path: str | Path, label: str) -> tuple[Path, dict]:
@@ -201,10 +212,53 @@ def _create_output_directory(output_root: str | Path) -> Path:
     raise RuntimeError("Could not create a unique pipeline output directory")
 
 
-def _selector(name: str, seed: int):
+def derive_image_seed(experiment_seed: int, image_id: str) -> int:
+    """Return a process-stable random-selection seed for one image."""
+    if isinstance(experiment_seed, bool) or not isinstance(experiment_seed, int):
+        raise TypeError("experiment_seed must be an integer")
+    if not isinstance(image_id, str) or not image_id:
+        raise ValueError("image_id must be a non-empty string")
+    payload = f"{experiment_seed}\0{image_id}".encode()
+    return int.from_bytes(hashlib.sha256(payload).digest()[:8], "big")
+
+
+def _selector(name: str, seed: int, image_id: str | None = None):
     if name not in SELECTORS:
         raise ValueError(f"Unknown selection strategy: {name}")
-    return partial(select_random, seed=seed) if name == "random" else SELECTORS[name]
+    if name != "random":
+        return SELECTORS[name]
+    if image_id is None:
+        return partial(select_random, seed=seed)
+    return partial(select_random, seed=derive_image_seed(seed, image_id))
+
+
+def _synchronize(device: torch.device) -> None:
+    """Synchronize only CUDA work so CPU timing remains inexpensive."""
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+
+
+def _timed_pipeline(device: torch.device, callback):
+    """Measure pipeline work, excluding later metrics and artifact serialization."""
+    _synchronize(device)
+    started = time.perf_counter()
+    result = callback()
+    _synchronize(device)
+    return result, finite_seconds(time.perf_counter() - started)
+
+
+def _atomic_json_write(path: Path, payload: dict) -> None:
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+    temporary.replace(path)
+
+
+def _write_run_status(path: Path, status: str, configuration: dict, error: Exception | None = None) -> None:
+    payload = {"status": status, "configuration": configuration}
+    if error is not None:
+        payload["error_type"] = type(error).__name__
+        payload["error_message"] = str(error)
+    _atomic_json_write(path, payload)
 
 
 def run_inference(
@@ -241,7 +295,6 @@ def run_inference(
             f"got coarse={coarse_device} and patch={patch_device}"
         )
 
-    selector = _selector(selection_strategy, seed)
     pairs = pair_samples(coarse_dataset, original_dataset)
     if max_images is not None:
         pairs = pairs[:max_images]
@@ -249,99 +302,113 @@ def run_inference(
         _validate_sample_pair(coarse_sample, original_sample)
 
     output_dir = _create_output_directory(output_root)
+    run_configuration = {
+        "selection_strategy": selection_strategy, "seed": seed, "budget": budget,
+        "patch_size": patch_size, "stride": stride, "threshold": threshold,
+        "device": str(coarse_device), "save_predictions": save_predictions,
+        "provenance": provenance or {},
+    }
+    status_path = output_dir / "status.json"
+    _write_run_status(status_path, "running", run_configuration)
     metrics = IntegratedMetricsAccumulator(threshold)
 
     records = []
     inference_seconds = evaluation_seconds = disk_write_seconds = 0.0
-    for index, (coarse_sample, original_sample) in enumerate(pairs):
-        started = time.perf_counter()
-        result = run_pipeline(
-            coarse_model, patch_model, coarse_sample, original_sample,
-            budget=budget, patch_size=patch_size, stride=stride,
-            selector=selector,
-        )
-        elapsed_seconds = finite_seconds(time.perf_counter() - started)
-        inference_seconds += elapsed_seconds
-        final_probs = result["final_probs"].detach().cpu()
-        coarse_probs = result["coarse_probs"].detach().cpu()
-        evaluation_started = time.perf_counter()
-        image_metrics = metrics.update(coarse_probs, final_probs, original_sample["mask"])
-        image_evaluation_seconds = finite_seconds(time.perf_counter() - evaluation_started)
-        evaluation_seconds += image_evaluation_seconds
-        prediction_path = None
-        image_disk_write_seconds = 0.0
-        if save_predictions:
-            write_started = time.perf_counter()
-            prediction_path = output_dir / f"prediction_{index:04d}.pt"
-            torch.save({
+    try:
+        for index, (coarse_sample, original_sample) in enumerate(pairs):
+            image_seed = derive_image_seed(seed, original_sample["image_id"])
+            selector = _selector(selection_strategy, seed, original_sample["image_id"])
+            result, elapsed_seconds = _timed_pipeline(
+                coarse_device,
+                lambda coarse_sample=coarse_sample, original_sample=original_sample, selector=selector: run_pipeline(
+                    coarse_model, patch_model, coarse_sample, original_sample,
+                    budget=budget, patch_size=patch_size, stride=stride,
+                    selector=selector,
+                ),
+            )
+            inference_seconds += elapsed_seconds
+            final_probs = result["final_probs"].detach().cpu()
+            coarse_probs = result["coarse_probs"].detach().cpu()
+            evaluation_started = time.perf_counter()
+            image_metrics = metrics.update(coarse_probs, final_probs, original_sample["mask"])
+            image_evaluation_seconds = finite_seconds(time.perf_counter() - evaluation_started)
+            evaluation_seconds += image_evaluation_seconds
+            prediction_path = None
+            image_disk_write_seconds = 0.0
+            if save_predictions:
+                write_started = time.perf_counter()
+                prediction_path = output_dir / f"prediction_{index:04d}.pt"
+                torch.save({
+                    "image_id": original_sample["image_id"],
+                    "coarse_probs": coarse_probs,
+                    "final_probs": final_probs,
+                    "final_mask": final_probs >= threshold,
+                    "selected_coordinates": result["selected_coordinates"],
+                    "candidate_count": result["candidate_count"],
+                    "threshold": threshold,
+                }, prediction_path)
+                image_disk_write_seconds = finite_seconds(time.perf_counter() - write_started)
+                disk_write_seconds += image_disk_write_seconds
+            records.append({
                 "image_id": original_sample["image_id"],
-                "coarse_probs": coarse_probs,
-                "final_probs": final_probs,
-                "final_mask": final_probs >= threshold,
-                "selected_coordinates": result["selected_coordinates"],
+                "prediction_file": prediction_path.name if prediction_path else None,
+                "original_shape": list(final_probs.shape),
+                "selected_coordinates": [list(coord) for coord in result["selected_coordinates"]],
                 "candidate_count": result["candidate_count"],
-                "threshold": threshold,
-            }, prediction_path)
-            image_disk_write_seconds = finite_seconds(time.perf_counter() - write_started)
-            disk_write_seconds += image_disk_write_seconds
-        records.append({
-            "image_id": original_sample["image_id"],
-            "prediction_file": prediction_path.name if prediction_path else None,
-            "original_shape": list(final_probs.shape),
-            "selected_coordinates": [list(coord) for coord in result["selected_coordinates"]],
-            "candidate_count": result["candidate_count"],
-            "selected_count": len(result["selected_coordinates"]),
-            "inference_seconds": elapsed_seconds,
-            "evaluation_seconds": image_evaluation_seconds,
-            "disk_write_seconds": image_disk_write_seconds,
-            "coarse_metrics": image_metrics["coarse"],
-            "refined_metrics": image_metrics["refined"],
-        })
+                "selected_count": len(result["selected_coordinates"]),
+                "effective_random_seed": image_seed if selection_strategy == "random" else None,
+                "inference_seconds": elapsed_seconds,
+                "evaluation_seconds": image_evaluation_seconds,
+                "disk_write_seconds": image_disk_write_seconds,
+                "coarse_metrics": image_metrics["coarse"],
+                "refined_metrics": image_metrics["refined"],
+            })
 
-    report = {
-        "selection_strategy": selection_strategy,
-        "seed": seed,
-        "budget": budget,
-        "patch_size": patch_size,
-        "stride": stride,
-        "threshold": threshold,
-        "device": str(coarse_device),
-        "save_predictions": save_predictions,
-        "images": records,
-        "provenance": provenance or {},
-    }
-    (output_dir / "run.json").write_text(
-        json.dumps(report, indent=2, sort_keys=True), encoding="utf-8"
-    )
-    aggregate_metrics = metrics.compute()
-    metrics_report = {
-        "threshold": threshold,
-        "images_evaluated": len(records),
-        "metric_definition": {
-            "dice": "pooled original-resolution pixel Dice at probability >= threshold",
-            "lesion_sensitivity": (
-                "8-connected ground-truth lesions matched one-to-one to "
-                "8-connected predictions by any-pixel overlap"
-            ),
-            "false_positives_per_image": (
-                "unmatched predicted components divided by evaluated images"
-            ),
-            "aggregation": "existing SegmentationMetricsAccumulator",
-        },
-        **aggregate_metrics,
-        "timing_seconds": {
-            "pipeline_inference_total": inference_seconds,
-            "pipeline_inference_mean_per_image": (
-                inference_seconds / len(records) if records else 0.0
-            ),
-            "metric_evaluation_total": evaluation_seconds,
-            "prediction_disk_writing_total": disk_write_seconds,
-        },
-    }
-    (output_dir / "metrics.json").write_text(
-        json.dumps(metrics_report, indent=2, sort_keys=True), encoding="utf-8"
-    )
-    _write_per_image_metrics(output_dir / "per_image_metrics.csv", records)
+        report = {
+            "selection_strategy": selection_strategy,
+            "seed": seed,
+            "budget": budget,
+            "patch_size": patch_size,
+            "stride": stride,
+            "threshold": threshold,
+            "device": str(coarse_device),
+            "save_predictions": save_predictions,
+            "random_seed_derivation": RANDOM_SEED_DERIVATION,
+            "images": records,
+            "provenance": provenance or {},
+        }
+        _atomic_json_write(output_dir / "run.json", report)
+        aggregate_metrics = metrics.compute()
+        metrics_report = {
+            "threshold": threshold,
+            "images_evaluated": len(records),
+            "metric_definition": {
+                "dice": "pooled original-resolution pixel Dice at probability >= threshold",
+                "lesion_sensitivity": (
+                    "8-connected ground-truth lesions matched one-to-one to "
+                    "8-connected predictions by any-pixel overlap"
+                ),
+                "false_positives_per_image": (
+                    "unmatched predicted components divided by evaluated images"
+                ),
+                "aggregation": "existing SegmentationMetricsAccumulator",
+            },
+            **aggregate_metrics,
+            "timing_seconds": {
+                "pipeline_inference_total": inference_seconds,
+                "pipeline_inference_mean_per_image": (
+                    inference_seconds / len(records) if records else 0.0
+                ),
+                "metric_evaluation_total": evaluation_seconds,
+                "prediction_disk_writing_total": disk_write_seconds,
+            },
+        }
+        _atomic_json_write(output_dir / "metrics.json", metrics_report)
+        _write_per_image_metrics(output_dir / "per_image_metrics.csv", records)
+        _write_run_status(status_path, "complete", run_configuration)
+    except Exception as exc:
+        _write_run_status(status_path, "failed", run_configuration, exc)
+        raise RunFailedError(output_dir, exc) from exc
     return output_dir
 
 

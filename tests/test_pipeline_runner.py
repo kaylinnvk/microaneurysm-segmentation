@@ -7,6 +7,10 @@ import torch
 from torch import nn
 
 from scripts.run_pipeline import (
+    RunFailedError,
+    _synchronize,
+    _timed_pipeline,
+    derive_image_seed,
     load_coarse_model,
     load_patch_model,
     pair_samples,
@@ -15,6 +19,7 @@ from scripts.run_pipeline import (
 )
 from src.models.coarse_unet import CoarseUNet
 from src.models.patch_unet import PatchUNet
+from src.selection.strategies import select_random
 
 
 class ConstantModel(nn.Module):
@@ -112,6 +117,7 @@ def test_run_inference_saves_maps_masks_and_reproducible_configuration(tmp_path)
     prediction = torch.load(output_dir / "prediction_0000.pt", weights_only=False)
     assert report["budget"] == 1
     assert report["provenance"]["coarse_checkpoint"] == "coarse.pt"
+    assert json.loads((output_dir / "status.json").read_text())["status"] == "complete"
     assert report["images"][0]["selected_count"] == 1
     assert prediction["final_probs"].shape == (1, 48, 80)
     assert prediction["final_mask"].dtype == torch.bool
@@ -160,3 +166,45 @@ def test_runner_reports_refinement_improvement_and_can_skip_prediction_tensors(t
     assert report["images"][0]["prediction_file"] is None
     assert not list(output_dir.glob("prediction_*.pt"))
     assert metrics["delta_refined_minus_coarse"]["dice"] > 0
+
+
+def test_random_seed_derivation_is_stable_and_budget_prefix_consistent():
+    first = derive_image_seed(42, "image-a")
+    assert first == derive_image_seed(42, "image-a")
+    assert first != derive_image_seed(43, "image-a")
+    assert first != derive_image_seed(42, "image-b")
+    probabilities = torch.zeros(1, 8, 8)
+    coordinates = [(x, y) for y in range(0, 8, 2) for x in range(0, 8, 2)]
+    small = select_random(probabilities, coordinates, 2, 3, seed=first)
+    large = select_random(probabilities, coordinates, 2, 8, seed=first)
+    assert large[:3] == small
+
+
+def test_cpu_and_mocked_cuda_timing_synchronization(monkeypatch):
+    calls = []
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device: calls.append(device))
+    _synchronize(torch.device("cpu"))
+    assert calls == []
+    result, elapsed = _timed_pipeline(torch.device("cuda:0"), lambda: "done")
+    assert result == "done"
+    assert elapsed >= 0
+    assert calls == [torch.device("cuda:0"), torch.device("cuda:0")]
+
+
+def test_failed_run_writes_status_manifest(monkeypatch, tmp_path):
+    coarse, original = _samples()
+    import scripts.run_pipeline as runner_module
+
+    def fail_pipeline(*args, **kwargs):
+        raise RuntimeError("synthetic inference failure")
+
+    monkeypatch.setattr(runner_module, "run_pipeline", fail_pipeline)
+    with pytest.raises(RunFailedError) as failure:
+        run_inference(
+            ConstantModel(0.2), ConstantModel(0.8), [coarse], [original],
+            selection_strategy="probability", budget=1, patch_size=16, stride=16,
+            threshold=0.5, seed=1, output_root=tmp_path,
+        )
+    status = json.loads((failure.value.output_dir / "status.json").read_text())
+    assert status["status"] == "failed"
+    assert status["error_type"] == "RuntimeError"

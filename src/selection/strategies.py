@@ -7,7 +7,6 @@ import torch
 
 from src.data_processing.patches import extract_patch
 
-
 Coordinate = tuple[int, int]
 
 
@@ -46,7 +45,11 @@ def select_random(
     _validate(probabilities, coordinates, patch_size, budget)
 
     rng = random.Random(seed)
-    return rng.sample(list(coordinates), min(budget, len(coordinates)))
+    ranked = list(coordinates)
+    rng.shuffle(ranked)
+    # A prefix of a single deterministic permutation makes larger budgets
+    # extend smaller ones for the same image-specific seed.
+    return ranked[:min(budget, len(ranked))]
 
 
 def _select_by_score(
