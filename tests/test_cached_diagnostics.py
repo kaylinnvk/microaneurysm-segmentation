@@ -88,12 +88,21 @@ def test_streamed_script_multiconfig_and_resume(tmp_path):
     output = tmp_path / "analysis"
     command = [sys.executable, "scripts/analyze_prediction_cache.py", "--cache-dir", str(tmp_path / "cache"),
                "--output-dir", str(output), "--patch-size", "2", "--thresholds", ".5",
-               "--fusion-alphas", "0", "1", "--progress-every", "1"]
+               "--fusion-alphas", "0", "1", "--progress-every", "1",
+               "--oracle-budgets", "0", "1", "--dice-oracle-budgets", "0", "1"]
     subprocess.run(command, check=True, cwd=Path(__file__).parents[1], capture_output=True, text=True)
     summary = json.loads((output / "summary.json").read_text())
     assert summary["images_completed"] == 2
     assert {row["configuration"] for row in summary["threshold_sweep"]} == {"uniform_a0", "uniform_a1"}
     assert "Baseline [1/2]" in (output / "analysis.log").read_text()
+    for filename in ("oracle_budget.csv", "dice_gain_oracle_budget.csv"):
+        rows = list(__import__("csv").DictReader((output / filename).open()))
+        assert len(rows) == 4
+        assert {row["configuration"] for row in rows} == {"uniform_a0", "uniform_a1"}
+        assert {row["requested_budget"] for row in rows} == {"0", "1"}
+        assert all(row["actual_selected_patch_count_mean"] in {"0.0", "1.0"} for row in rows)
+    assert (output / "intermediate" / "oracle_dice_gain" / "uniform_a0" / "a.json").is_file()
+    assert (output / "dice_gain_oracle_performance_vs_budget.png").is_file()
     subprocess.run(command + ["--resume"], check=True, cwd=Path(__file__).parents[1], capture_output=True, text=True)
     changed = command.copy(); changed[changed.index("--thresholds") + 1] = ".4"
     failed = subprocess.run(changed + ["--resume"], cwd=Path(__file__).parents[1], capture_output=True, text=True)

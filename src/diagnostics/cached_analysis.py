@@ -263,14 +263,17 @@ def oracle_select_dice_gain(
     budget: int, threshold: float = 0.5, alpha: float = 1.0,
     weights: str = "uniform",
 ) -> list[tuple[int, int]]:
-    """Greedily maximize pooled pixel Dice after each cached patch addition.
+    """Greedily maximize *per-image* pixel Dice after each patch addition.
 
     At each step every remaining candidate is evaluated with the same weighted
     reconstruction and linear fusion rule used by analysis. Only pixels in
     that candidate's footprint are reconsidered, making the cost practical
     for diagnostic grids. This is a greedy local objective, not a global
     combinatorial Dice optimum, and uses ground truth exclusively for oracle
-    diagnostics.
+    diagnostics. Dataset-global pooled Dice is computed only afterwards by
+    aggregating the independently selected image results. The procedure always
+    returns ``min(budget, candidate_count)`` selections, even when a marginal
+    Dice gain is zero or negative, so requested budgets remain comparable.
     """
     if budget < 0 or not 0 <= threshold <= 1 or not 0 <= alpha <= 1:
         raise ValueError("budget must be non-negative and threshold/alpha in [0,1]")

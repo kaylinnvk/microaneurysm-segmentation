@@ -26,7 +26,7 @@ from src.diagnostics.cached_analysis import (PredictionCache, candidate_coverage
     oracle_select_dice_gain, weighted_reconstruct)
 from src.evaluation.metrics import SegmentationMetricsAccumulator
 
-ANALYSIS_VERSION = 2
+ANALYSIS_VERSION = 3
 
 
 def atomic_json(path: Path, value: dict) -> None:
@@ -106,35 +106,54 @@ def report_progress(log, stage, index, total, image_id, started, every):
 def run_oracle(cache, ids, args, config, output, log, kind, budgets):
     if not budgets:
         log.info("Skipping %s oracle: no budgets requested", kind); return
-    stage = output / "intermediate" / f"oracle_{kind}"; stage.mkdir(parents=True, exist_ok=True)
-    log.info("Starting %s oracle; budgets=%s", kind, budgets); started = time.perf_counter()
-    maximum = max(budgets); first = config["configs"][0]
-    for index, image_id in enumerate(ids, 1):
-        destination = stage / f"{image_id}.json"
-        if args.resume and destination.is_file(): continue
-        record = cache.load(image_id)
-        if record is None: continue
-        selected = (oracle_select(record["target"], record["coordinates"], args.patch_size, maximum) if kind == "coverage" else oracle_select_dice_gain(
-            record["coarse_probs"], record["individual_patch_probs"], record["coordinates"], record["target"], args.patch_size, maximum, args.lesion_threshold, first["fusion_alpha"], first["overlap_weight"]))
-        rows = []
-        for budget in budgets: # reuse the greedy prefix for every nested budget
-            coords = selected[:budget]; indices = [record["coordinates"].index(c) for c in coords]
-            patch, _ = weighted_reconstruct(record["coarse_probs"], record["individual_patch_probs"][indices], coords, args.patch_size, first["overlap_weight"])
-            metric = SegmentationMetricsAccumulator(args.lesion_threshold); metric.update(fuse_probabilities(record["coarse_probs"], patch, first["fusion_alpha"]), record["target"])
-            rows.append({"budget": budget, "accumulator_state": metric.state_dict(), **metric.compute()})
-        atomic_json(destination, {"image_id": image_id, "rows": rows})
-        report_progress(log, f"{kind} oracle", index, len(ids), image_id, started, args.progress_every)
-    combined = {budget: SegmentationMetricsAccumulator(args.lesion_threshold) for budget in budgets}
+    root = output / "intermediate" / f"oracle_{kind}"
+    log.info("Starting %s oracle; budgets=%s", kind, budgets); maximum = max(budgets)
+    all_rows = []
     fields = ("tp", "fp", "fn", "matched", "lesions", "false_positives",
               "empty_image_false_positives", "empty_images", "image_count")
-    for path in stage.glob("*.json"):
-        for row in json.loads(path.read_text(encoding="utf-8"))["rows"]:
-            target = combined[row["budget"]]
-            for field in fields:
-                setattr(target, field, getattr(target, field) + int(row["accumulator_state"][field]))
+    for item in config["configs"]:
+        stage = root / item["name"]; stage.mkdir(parents=True, exist_ok=True)
+        started = time.perf_counter()
+        for index, image_id in enumerate(ids, 1):
+            destination = stage / f"{image_id}.json"
+            if not (args.resume and destination.is_file()):
+                record = cache.load(image_id)
+                if record is None: continue
+                selected = (oracle_select(record["target"], record["coordinates"], args.patch_size, maximum) if kind == "coverage" else oracle_select_dice_gain(
+                    record["coarse_probs"], record["individual_patch_probs"], record["coordinates"], record["target"], args.patch_size, maximum, args.lesion_threshold, item["fusion_alpha"], item["overlap_weight"]))
+                rows = []
+                for budget in budgets: # Nested budgets deliberately reuse one greedy prefix.
+                    coords = selected[:budget]; indices = [record["coordinates"].index(c) for c in coords]
+                    patch, _ = weighted_reconstruct(record["coarse_probs"], record["individual_patch_probs"][indices], coords, args.patch_size, item["overlap_weight"])
+                    metric = SegmentationMetricsAccumulator(args.lesion_threshold); metric.update(fuse_probabilities(record["coarse_probs"], patch, item["fusion_alpha"]), record["target"])
+                    rows.append({"requested_budget": budget, "actual_selected_patch_count": len(coords), "accumulator_state": metric.state_dict(), **metric.compute()})
+                atomic_json(destination, {"analysis_version": ANALYSIS_VERSION, "configuration": item, "image_id": image_id, "rows": rows})
+            report_progress(log, f"{kind} oracle {item['name']}", index, len(ids), image_id, started, args.progress_every)
+        combined = {budget: SegmentationMetricsAccumulator(args.lesion_threshold) for budget in budgets}
+        actual_counts = {budget: 0 for budget in budgets}; image_counts = {budget: 0 for budget in budgets}
+        for path in stage.glob("*.json"):
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            if saved.get("analysis_version") != ANALYSIS_VERSION or saved.get("configuration") != item:
+                raise ValueError(f"incompatible oracle checkpoint: {path}")
+            for row in saved["rows"]:
+                budget = row["requested_budget"]; target = combined[budget]
+                actual_counts[budget] += row["actual_selected_patch_count"]; image_counts[budget] += 1
+                for field in fields: setattr(target, field, getattr(target, field) + int(row["accumulator_state"][field]))
+        for budget, accumulator in combined.items():
+            all_rows.append({"configuration": item["name"], "fusion_alpha": item["fusion_alpha"], "overlap_weight": item["overlap_weight"], "requested_budget": budget, "actual_selected_patch_count_total": actual_counts[budget], "actual_selected_patch_count_mean": actual_counts[budget] / image_counts[budget] if image_counts[budget] else 0, **accumulator.compute()})
     write_csv(output / ("oracle_budget.csv" if kind == "coverage" else "dice_gain_oracle_budget.csv"),
-              [{"budget": budget, **accumulator.compute()} for budget, accumulator in combined.items()])
-    log.info("Finished %s oracle; per-image checkpoints=%s", kind, stage)
+              all_rows)
+    plot_oracle(output, kind, all_rows)
+    log.info("Finished %s oracle; per-image checkpoints=%s", kind, root)
+
+
+def plot_oracle(output, kind, rows):
+    plt.figure()
+    for name in sorted({row["configuration"] for row in rows}):
+        group = [row for row in rows if row["configuration"] == name]
+        plt.plot([row["requested_budget"] for row in group], [row["dice"] for row in group], marker="o", label=name)
+    plt.xlabel("Requested patch budget"); plt.ylabel("Pooled Dice"); plt.legend(); plt.tight_layout()
+    plt.savefig(output / ("oracle_performance_vs_budget.png" if kind == "coverage" else "dice_gain_oracle_performance_vs_budget.png"), dpi=160); plt.close()
 
 
 def main() -> None:

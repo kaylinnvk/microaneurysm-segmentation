@@ -86,6 +86,14 @@ For a full resumable oracle run, omit `--max-images`; after an interruption,
 rerun the *identical* command with `--resume`. Per-image oracle JSON files are
 reused. Use `--force-recompute` only when deliberately replacing an output.
 
+Oracle outputs are configuration-scoped. `oracle_budget.csv` and
+`dice_gain_oracle_budget.csv` contain `configuration`, `fusion_alpha`,
+`overlap_weight`, `requested_budget`, and aggregate/mean actual selected patch
+counts in addition to the pooled metrics. Per-image checkpoints live under
+`intermediate/oracle_<objective>/<configuration>/`; incompatible checkpoints
+are rejected. The matching `*_performance_vs_budget.png` figures compare
+pooled Dice across configurations.
+
 Adjust the paths, CUDA device, and batch size for the cluster. No scheduler is assumed. Copy the cache with a checksum-preserving tool such as `rsync -a --checksum /path/ddr_valid_cache/ local/path/`; then run the analysis command locally because analysis never loads models.
 
 The inference command measures free space before work and stops if its conservative uncompressed estimate does not fit. Estimate: four FP32 full-resolution arrays per image (coarse, reconstructed patch, target, coverage) require `16 * H * W` bytes, plus `4 * number_of_patches * patch_size²` bytes for individual patch outputs. For 149 images at 2048×2048 and a 256/128 grid this is about 18 GiB before serialization overhead; provision at least 30 GiB. GPU memory is model-, resolution-, and batch-size-dependent; begin with batch size 1 and raise it after observing the recorded peak allocation. These are planning estimates, not results.
