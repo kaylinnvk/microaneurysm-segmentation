@@ -1,5 +1,9 @@
 import pytest
 import torch
+import json
+import subprocess
+import sys
+from pathlib import Path
 
 from src.diagnostics.cached_analysis import (
     PredictionCache,
@@ -68,3 +72,29 @@ def test_cache_rejects_bad_metadata(tmp_path):
     incomplete = dict(record); incomplete.pop("individual_patch_probs")
     with pytest.raises(ValueError, match="invalid prediction"):
         cache.save("incomplete", incomplete)
+
+
+def test_streamed_script_multiconfig_and_resume(tmp_path):
+    """The CLI loads synthetic records incrementally and rejects stale resumes."""
+    metadata = {"dataset": "synthetic", "patch_size": 2, "patch_threshold": .5,
+                "coarse_checkpoint_name": "coarse.pt", "coarse_epoch": 1,
+                "patch_checkpoint_name": "patch.pt", "patch_epoch": 1, "precision": "fp32"}
+    cache = PredictionCache(tmp_path / "cache", metadata)
+    for image_id, target in (("a", torch.tensor([[1., 0.], [0., 0.]])), ("b", torch.zeros(2, 2))):
+        cache.save(image_id, {"coarse_probs": torch.zeros(2, 2), "patch_probs": target,
+                              "target": target, "coordinates": [(0, 0)],
+                              "candidate_coordinates": [(0, 0)],
+                              "individual_patch_probs": target[None, None].float()})
+    output = tmp_path / "analysis"
+    command = [sys.executable, "scripts/analyze_prediction_cache.py", "--cache-dir", str(tmp_path / "cache"),
+               "--output-dir", str(output), "--patch-size", "2", "--thresholds", ".5",
+               "--fusion-alphas", "0", "1", "--progress-every", "1"]
+    subprocess.run(command, check=True, cwd=Path(__file__).parents[1], capture_output=True, text=True)
+    summary = json.loads((output / "summary.json").read_text())
+    assert summary["images_completed"] == 2
+    assert {row["configuration"] for row in summary["threshold_sweep"]} == {"uniform_a0", "uniform_a1"}
+    assert "Baseline [1/2]" in (output / "analysis.log").read_text()
+    subprocess.run(command + ["--resume"], check=True, cwd=Path(__file__).parents[1], capture_output=True, text=True)
+    changed = command.copy(); changed[changed.index("--thresholds") + 1] = ".4"
+    failed = subprocess.run(changed + ["--resume"], cwd=Path(__file__).parents[1], capture_output=True, text=True)
+    assert failed.returncode != 0 and "incompatible" in failed.stderr

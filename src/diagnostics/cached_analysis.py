@@ -150,6 +150,12 @@ class PredictionCache:
             record = self.load(path.stem)
             if record is not None: yield record
 
+    def image_ids(self) -> list[str]:
+        """Return cache file stems without loading their tensor payloads."""
+        if not self.images.is_dir():
+            return []
+        return [path.stem for path in sorted(self.images.glob("*.pt"))]
+
 
 def weighted_reconstruct(coarse_probs, patch_probabilities, coordinates, patch_size: int,
                          weights: str = "uniform") -> tuple[torch.Tensor, torch.Tensor]:

@@ -239,6 +239,27 @@ class SegmentationMetricsAccumulator:
             self.empty_images, self.image_count,
         )
 
+    def state_dict(self) -> dict[str, int | float]:
+        """Return a JSON-safe checkpoint for a streamed evaluation."""
+        return {
+            "threshold": self.threshold, "tp": self.tp, "fp": self.fp,
+            "fn": self.fn, "matched": self.matched, "lesions": self.lesions,
+            "false_positives": self.false_positives,
+            "empty_image_false_positives": self.empty_image_false_positives,
+            "empty_images": self.empty_images, "image_count": self.image_count,
+        }
+
+    @classmethod
+    def from_state_dict(cls, state: dict[str, int | float]) -> "SegmentationMetricsAccumulator":
+        """Restore a checkpoint made by :meth:`state_dict`."""
+        result = cls(float(state["threshold"]))
+        for name in (
+            "tp", "fp", "fn", "matched", "lesions", "false_positives",
+            "empty_image_false_positives", "empty_images", "image_count",
+        ):
+            setattr(result, name, int(state[name]))
+        return result
+
 
 def _format_metrics(tp: int, fp: int, fn: int, matched: int, lesions: int,
                     false_positives: int, empty_fp: int, empty_images: int,

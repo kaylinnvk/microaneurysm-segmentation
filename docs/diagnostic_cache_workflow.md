@@ -30,6 +30,62 @@ absolute counts and runs the separate greedy Dice-gain oracle using cached
 patch predictions, the selected overlap rule, and fusion alpha. Neither oracle
 is deployable or globally optimal.
 
+## CPU-only streamed diagnostics
+
+`analyze_prediction_cache.py` loads and releases one cache record at a time;
+it never loads a model or modifies the cache. It writes immediately flushed
+terminal/file logs to `analysis.log`, atomic per-image intermediate records,
+and `analysis_state.json`. The latter includes the cache provenance and every
+analysis option; `--resume` refuses any mismatch rather than silently mixing
+experiments. `--force-recompute` starts a new analysis in an existing output
+directory. The process should therefore use memory roughly proportional to the
+largest record (plus the current oracle workspace), rather than the full cache.
+
+For a CPU-only AIStation checkout at `/124040033/microaneurysm-segmentation`:
+
+```bash
+cd /124040033/microaneurysm-segmentation
+python scripts/analyze_prediction_cache.py \
+  --cache-dir predictions/ddr_valid_full_20261203 \
+  --output-dir outputs/ddr_valid_analysis_cpu_smoke_20261204 \
+  --patch-size 256 --max-images 2 --threads 3 --progress-every 1
+```
+
+Run the unified coarse/patch baseline comparisons (alpha 0 is coarse-only and
+alpha 1 is exhaustive patch-only) in a new directory:
+
+```bash
+python scripts/analyze_prediction_cache.py \
+  --cache-dir predictions/ddr_valid_full_20261203 \
+  --output-dir outputs/ddr_valid_analysis_unified_cpu_20261204 \
+  --patch-size 256 --threads 3 --progress-every 5 \
+  --fusion-alphas 0 1 --overlap-weights uniform
+```
+
+Run uniform fusion configurations in one cache pass:
+
+```bash
+python scripts/analyze_prediction_cache.py \
+  --cache-dir predictions/ddr_valid_full_20261203 \
+  --output-dir outputs/ddr_valid_analysis_fusion_cpu_20261204 \
+  --patch-size 256 --threads 3 --progress-every 5 \
+  --fusion-alphas 0 0.25 0.5 0.75 1 --overlap-weights uniform
+```
+
+Oracle smoke benchmark (the Dice-gain oracle remains intentionally expensive):
+
+```bash
+python scripts/analyze_prediction_cache.py \
+  --cache-dir predictions/ddr_valid_full_20261203 \
+  --output-dir outputs/ddr_valid_analysis_oracle_smoke_20261204 \
+  --patch-size 256 --threads 3 --max-images 2 --progress-every 1 \
+  --oracle-budgets 0 5 10 25 --dice-oracle-budgets 0 5 10 25
+```
+
+For a full resumable oracle run, omit `--max-images`; after an interruption,
+rerun the *identical* command with `--resume`. Per-image oracle JSON files are
+reused. Use `--force-recompute` only when deliberately replacing an output.
+
 Adjust the paths, CUDA device, and batch size for the cluster. No scheduler is assumed. Copy the cache with a checksum-preserving tool such as `rsync -a --checksum /path/ddr_valid_cache/ local/path/`; then run the analysis command locally because analysis never loads models.
 
 The inference command measures free space before work and stops if its conservative uncompressed estimate does not fit. Estimate: four FP32 full-resolution arrays per image (coarse, reconstructed patch, target, coverage) require `16 * H * W` bytes, plus `4 * number_of_patches * patch_size²` bytes for individual patch outputs. For 149 images at 2048×2048 and a 256/128 grid this is about 18 GiB before serialization overhead; provision at least 30 GiB. GPU memory is model-, resolution-, and batch-size-dependent; begin with batch size 1 and raise it after observing the recorded peak allocation. These are planning estimates, not results.
