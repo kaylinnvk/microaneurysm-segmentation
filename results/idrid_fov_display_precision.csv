@@ -1,0 +1,13 @@
+dataset,budget,selector,dice,lesion_sensitivity,false_positives_per_image
+idrid,50,learned,0.3619,0.4378,10.15
+idrid,50,probability,0.3164,0.4406,10.52
+idrid,50,random,0.3738,0.4442,12.41
+idrid,50,uncertainty,0.3121,0.4304,10.33
+idrid,100,learned,0.3380,0.4286,11.30
+idrid,100,probability,0.3015,0.4553,13.26
+idrid,100,random,0.3561,0.4599,16.04
+idrid,100,uncertainty,0.3021,0.4479,12.07
+idrid,200,learned,0.3340,0.4313,11.63
+idrid,200,probability,0.3036,0.4719,18.70
+idrid,200,random,0.3319,0.4848,20.63
+idrid,200,uncertainty,0.3021,0.4618,15.70

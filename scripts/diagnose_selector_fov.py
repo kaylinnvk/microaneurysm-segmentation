@@ -119,29 +119,26 @@ def main() -> None:
     probability_count = int(comparisons["Coarse probability"]["fov_restricted_metrics"][
         "false_positives_per_image"
     ])
-    learned_full_count = int(comparisons["Learned benefit"]["full_image_metrics"][
-        "false_positives_per_image"
-    ])
     learned_fov_count = int(comparisons["Learned benefit"]["fov_restricted_metrics"][
         "false_positives_per_image"
     ])
     panels = (
+        ("Original image", None),
         ("Ground truth", truth),
         (f"Coarse probability, FOV ({probability_count} FP)", exports["Coarse probability"]),
-        (f"Learned, full image ({learned_full_count} FP)", outputs["Learned benefit"][0]),
         (f"Learned, FOV ({learned_fov_count} FP)", exports["Learned benefit"]),
     )
     fig, axes = plt.subplots(1, 4, figsize=(15, 4.3), layout="constrained")
     rgb = image.permute(1, 2, 0).numpy()
     for ax, (title, mask) in zip(axes, panels, strict=True):
         ax.imshow(rgb)
-        ax.contour(fov.numpy(), levels=[0.5], colors="white", linewidths=0.6)
-        y, x = mask.nonzero(as_tuple=True)
-        ax.scatter(x.numpy(), y.numpy(), color="#00FFFF", s=1, linewidths=0, rasterized=True)
+        if mask is not None:
+            y, x = mask.nonzero(as_tuple=True)
+            ax.scatter(x.numpy(), y.numpy(), color="#00FFFF", s=1, linewidths=0, rasterized=True)
         ax.set_title(title)
         ax.axis("off")
-    fig.suptitle(f"{args.image_id} · budget 200 · cyan: mask pixels · white: estimated retinal FOV")
-    fig.savefig(args.output / "fov_export_comparison.pdf", dpi=200)
+    fig.suptitle(f"{args.image_id} · budget 200 · cyan: annotation or FOV-masked prediction")
+    fig.savefig(args.output / "fov_export_clean.pdf", dpi=200)
     plt.close(fig)
     print(json.dumps(report, indent=2))
 
