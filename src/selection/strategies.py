@@ -6,6 +6,12 @@ from collections.abc import Sequence
 import torch
 
 from src.data_processing.patches import extract_patch
+from src.selection.features import (
+    FEATURE_NAMES,
+    binary_entropy,
+    extract_patch_features,
+    feature_matrix,
+)
 
 Coordinate = tuple[int, int]
 
@@ -58,16 +64,17 @@ def _select_by_score(
     patch_size: int,
     budget: int,
     score_fn,
+    transform=None,
 ) -> list[Coordinate]:
     _validate(probabilities, coordinates, patch_size, budget)
 
-    if budget == 0:
+    if budget == 0 or not coordinates:
         return []
 
-    scores = []
-    for coord in coordinates:
-        patch = extract_patch(probabilities, coord, patch_size)
-        scores.append(score_fn(patch).item())
+    score_map = probabilities if transform is None else transform(probabilities)
+    scores = torch.stack(
+        [score_fn(extract_patch(score_map, coord, patch_size)) for coord in coordinates]
+    ).tolist()
 
     # Stable ordering ensures reproducible tie-breaking.
     ranked_indices = sorted(
@@ -75,10 +82,7 @@ def _select_by_score(
         key=lambda i: scores[i],
         reverse=True,
     )
-    return [
-        coordinates[i]
-        for i in ranked_indices[:budget]
-    ]
+    return [coordinates[i] for i in ranked_indices[:budget]]
 
 
 def select_probability(
@@ -109,18 +113,73 @@ def select_uncertainty(
     This measures uncertainty in the coarse predictions,
     not the expected benefit of high-resolution refinement.
     """
-    def entropy_score(p):
-        # Avoid log(0) without changing the caller's tensor.
-        eps = torch.finfo(p.dtype).eps
-        q = p.clamp(eps, 1 - eps)
-        entropy = -(q * torch.log(q)
-                    + (1 - q) * torch.log1p(-q))
-        return entropy.mean()
 
     return _select_by_score(
         probabilities,
         coordinates,
         patch_size,
         budget,
-        score_fn=entropy_score,
+        score_fn=torch.mean,
+        transform=binary_entropy,
     )
+
+
+class LearnedBenefitSelector:
+    """Callable top-K selector backed by the benefit MLP."""
+
+    def __init__(
+        self,
+        model,
+        scaler,
+        feature_names=FEATURE_NAMES,
+        threshold: float = 0.5,
+        percentile: float = 90.0,
+    ):
+        self.model = model
+        self.scaler = scaler
+        self.feature_names = tuple(feature_names)
+        self.threshold = threshold
+        self.percentile = percentile
+
+        if tuple(FEATURE_NAMES) != self.feature_names:
+            raise ValueError("Feature names must match FEATURE_NAMES")
+        if not 0 <= threshold <= 1:
+            raise ValueError("threshold must be between 0 and 1")
+        if not 0 <= percentile <= 100:
+            raise ValueError("percentile must be between 0 and 100")
+
+    @torch.no_grad()
+    def __call__(
+        self,
+        probabilities: torch.Tensor,
+        coordinates: Sequence[Coordinate],
+        patch_size: int,
+        budget: int,
+    ) -> list[Coordinate]:
+        _validate(probabilities, coordinates, patch_size, budget)
+
+        if budget == 0:
+            return []
+
+        records = extract_patch_features(
+            probabilities=probabilities,
+            coordinates=coordinates,
+            patch_size=patch_size,
+            threshold=self.threshold,
+            percentile=self.percentile,
+        )
+        features = feature_matrix(records)
+        # Checkpoints commonly keep the scaler and MLP on CPU, even when
+        # the segmentation models and feature extraction run on CUDA.
+        if self.scaler.mean is not None:
+            features = features.to(self.scaler.mean.device)
+        standardized = self.scaler.transform(features)
+        self.model.eval()
+        model_device = next(self.model.parameters()).device
+        scores = self.model(standardized.to(model_device)).detach().cpu()
+
+        ranked = sorted(
+            range(len(coordinates)),
+            key=lambda i: (-float(scores[i].item()), i),
+        )
+        return [coordinates[i] for i in ranked[: min(budget, len(coordinates))]]

@@ -70,9 +70,7 @@ def main():
         mode="coarse",
         image_size=tuple(checkpoint["settings"]["image_size"]),
         root=ROOT,
-    )
-    original_dataset = RetinalDataset(
-        "ddr", "valid", mode="original", root=ROOT
+        include_original_mask=True,
     )
 
     count = min(
@@ -103,10 +101,6 @@ def main():
             desc="Lesion validation",
         ):
             coarse = coarse_dataset[index]
-            original = original_dataset[index]
-
-            if coarse["image_id"] != original["image_id"]:
-                raise RuntimeError("Image IDs do not match.")
 
             logits = model(coarse["image"][None].to(device))
             probability = restore_probability_map(
@@ -119,10 +113,10 @@ def main():
 
             for threshold, accumulator in accumulators.items():
                 result = accumulator.update(
-                    probability, original["mask"]
+                    probability, coarse["original_mask"]
                 )
                 per_image.append({
-                    "image_id": original["image_id"],
+                    "image_id": coarse["image_id"],
                     "threshold": threshold,
                     **result,
                 })

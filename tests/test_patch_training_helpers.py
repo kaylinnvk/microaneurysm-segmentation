@@ -25,6 +25,27 @@ def test_checkpoint_roundtrip(tmp_path):
     assert all(torch.equal(a, b) for a, b in zip(model.parameters(), clone.parameters()))
 
 
+def test_checkpoint_restores_scaler_state(tmp_path):
+    class FakeScaler:
+        def __init__(self, value):
+            self.value = value
+
+        def state_dict(self):
+            return {"value": self.value}
+
+        def load_state_dict(self, state):
+            self.value = state["value"]
+
+    model = PatchUNet(channels=(8, 16))
+    path = tmp_path / "amp.pt"
+    save_checkpoint(path, model, None, 3, {}, {}, scaler=FakeScaler(128))
+
+    scaler = FakeScaler(1)
+    load_checkpoint(path, PatchUNet(channels=(8, 16)), scaler=scaler)
+
+    assert scaler.value == 128
+
+
 def test_checkpoint_restores_all_rng_states_and_loader_generator(tmp_path):
     random.seed(17)
     np.random.seed(17)

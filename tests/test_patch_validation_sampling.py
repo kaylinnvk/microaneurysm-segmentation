@@ -5,6 +5,7 @@ from torch.utils.data import Subset
 
 from src.training.train_patch_unet import (
     _should_run_full_validation,
+    _should_run_patch_validation,
     _stratified_subset_indices,
 )
 
@@ -87,3 +88,12 @@ def test_full_validation_runs_every_five_epochs_and_at_final_epoch():
     assert scheduled == list(range(5, 51, 5))
     assert _should_run_full_validation(52, 52, 5)
     assert not _should_run_full_validation(51, 52, 5)
+
+
+def test_patch_validation_can_run_at_full_image_selection_cadence():
+    scheduled = [
+        epoch for epoch in range(1, 51)
+        if _should_run_patch_validation(epoch, 5)
+    ]
+    assert scheduled == list(range(5, 51, 5))
+    assert all(_should_run_patch_validation(epoch, 1) for epoch in range(1, 6))

@@ -3,6 +3,7 @@ import torch
 
 from src.evaluation.metrics import (
     SegmentationMetricsAccumulator,
+    SegmentationMetricTarget,
     _components,
     _maximum_cardinality_matching,
     _maximum_matches,
@@ -79,6 +80,11 @@ def test_incremental_metrics_match_variable_size_reference():
     assert accumulator.compute() == expected
     assert per_image[0] == segmentation_metrics(probs_a[None], target_a[None], 0.5)
     assert per_image[1] == segmentation_metrics(probs_b[None], target_b[None], 0.5)
+
+    prepared = SegmentationMetricTarget.from_tensor(target_a)
+    for probs in (probs_a, 1 - probs_a):
+        expected_image = segmentation_metrics(probs[None], target_a[None], 0.5)
+        assert accumulator.update(probs, prepared) == expected_image
 
 
 def test_compact_overlap_matching_matches_previous_implementation():

@@ -1,0 +1,21 @@
+seed: 42
+
+features:
+  patch_threshold: 0.5
+  entropy_percentile: 90.0
+
+labels:
+  lesion_threshold: 0.5
+  false_positive_penalty: 1.0
+
+training:
+  hidden_sizes: [32, 16]
+  dropout: 0.0
+  learning_rate: 0.001
+  weight_decay: 0.0001
+  batch_size: 256
+  epochs: 100
+  patience: 10
+
+evaluation:
+  budgets_percent: [5, 10, 20, 40]
