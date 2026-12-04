@@ -146,6 +146,6 @@ def test_pipeline_custom_selector(samples):
     )
 
     assert result["selected_coordinates"] == [
+        (128, 88),
         (148, 88),
-        (148, 88),
-    ] if False else result["selected_coordinates"]
+    ]

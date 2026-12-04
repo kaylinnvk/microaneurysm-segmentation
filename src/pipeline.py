@@ -1,16 +1,16 @@
 """Two-stage microaneurysm segmentation inference pipeline."""
 
-import torch
-
 from collections.abc import Callable
 
-from src.selection.strategies import select_probability
+import torch
+
 from src.data_processing.coordinates import restore_probability_map
 from src.data_processing.patches import (
     extract_patch,
     generate_patch_coordinates,
 )
 from src.evaluation.merging import merge_patch_predictions
+from src.selection.strategies import select_probability
 
 
 @torch.no_grad()
@@ -30,6 +30,9 @@ def run_pipeline(
     Expects single-image, unbatched samples from RetinalDataset.
     Both models must be on the same device.
     """
+    if isinstance(budget, bool) or not isinstance(budget, int) or budget < 0:
+        raise ValueError("budget must be a non-negative integer")
+
     if patch_size <= 0:
         raise ValueError("patch_size must be positive")
 
@@ -43,6 +46,12 @@ def run_pipeline(
         raise ValueError("Coarse and original samples must match")
 
     device = next(coarse_model.parameters()).device
+    patch_device = next(patch_model.parameters()).device
+    if patch_device != device:
+        raise ValueError(
+            "Coarse and patch models must be on the same device; "
+            f"got coarse={device} and patch={patch_device}"
+        )
 
     original_image = original_sample["image"]
     coarse_image = coarse_sample["image"].unsqueeze(0).to(device)
@@ -61,6 +70,15 @@ def run_pipeline(
         coarse_probs[0],
         coarse_sample["metadata"],
     )
+
+    expected_original_shape = (1, *original_image.shape[-2:])
+
+    if original_coarse_probs.shape != expected_original_shape:
+        raise ValueError(
+            f"Restored probability map shape "
+            f"{tuple(original_coarse_probs.shape)} does not match "
+            f"expected shape {expected_original_shape}"
+        )
 
     # 3. Generate fixed candidate grid.
     coordinates = generate_patch_coordinates(

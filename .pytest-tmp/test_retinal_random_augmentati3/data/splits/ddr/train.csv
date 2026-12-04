@@ -1,2 +1,0 @@
-image_id,image_path,mask_path
-sample,data/raw/ddr/images/train/sample.jpg,data/raw/ddr/masks/train/microaneurysms/sample.tif

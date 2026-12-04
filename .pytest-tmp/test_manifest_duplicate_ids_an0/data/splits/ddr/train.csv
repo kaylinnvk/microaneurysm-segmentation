@@ -1,2 +1,0 @@
-image_id,image_path,mask_path
-a,data/raw/ddr/images/train/a.png,data/raw/ddr/masks/train/a.tif

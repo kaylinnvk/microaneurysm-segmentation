@@ -76,6 +76,9 @@ Install PyTorch separately according to your computing platform.
 See [the data guide](docs/data.md) for dataset loading, training augmentation,
 FOV filtering, and local coordinate/patch caching. Interface conventions are
 documented in [docs/interfaces.md](docs/interfaces.md).
+For baseline two-stage inference, evaluation, experiment sweeps, checkpoint
+contracts, and output interpretation, see the
+[pipeline integration guide](docs/pipeline_usage.md).
 
 ## Collaboration
 
