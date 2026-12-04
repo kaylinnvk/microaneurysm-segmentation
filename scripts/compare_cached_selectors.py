@@ -24,11 +24,13 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from src.diagnostics.cached_analysis import PredictionCache, fuse_probabilities, weighted_reconstruct
+from src.diagnostics.cached_analysis import _as_2d, PredictionCache, fuse_probabilities, weighted_reconstruct
 from src.evaluation.metrics import SegmentationMetricsAccumulator
 from src.selection.strategies import select_probability, select_random, select_uncertainty
 
-VERSION = 1
+# Bump when result semantics/provenance validation change; old partial outputs
+# must not be resumed with a different cache-shape handling implementation.
+VERSION = 2
 SELECTORS = {"probability": select_probability, "uncertainty": select_uncertainty}
 
 
@@ -82,25 +84,47 @@ def rss_gib() -> float | None:
         return None
 
 
+def binary_mask_2d(value: torch.Tensor, name: str, threshold: float | None = None) -> np.ndarray:
+    """Use the cache's canonical [H,W]/[1,H,W] conversion before OpenCV."""
+    try:
+        array = _as_2d(value).numpy()
+    except ValueError as error:
+        raise ValueError(f"{name} must have shape [H,W] or [1,H,W]") from error
+    if not np.isfinite(array).all():
+        raise ValueError(f"{name} contains non-finite values")
+    mask = array > 0 if threshold is None else array >= threshold
+    result = np.ascontiguousarray(mask, dtype=np.uint8)
+    if result.ndim != 2 or result.dtype != np.uint8 or not result.flags.c_contiguous:
+        raise ValueError(f"{name} mask must be a C-contiguous 2-D uint8 array; got shape={result.shape}, dtype={result.dtype}")
+    return result
+
+
 def coverage_metrics(target: torch.Tensor, coarse: torch.Tensor, coordinates: list[tuple[int, int]], patch_size: int, threshold: float) -> dict:
     """GT-only diagnostics; never called until after selector ranking."""
-    truth = torch.as_tensor(target).cpu().numpy() > 0
-    coarse_pred = torch.as_tensor(coarse).cpu().numpy() >= threshold
-    covered = np.zeros_like(truth, dtype=bool)
+    truth = binary_mask_2d(target, "target")
+    coarse_pred = binary_mask_2d(coarse, "coarse_probs", threshold)
+    if truth.shape != coarse_pred.shape:
+        raise ValueError(f"target and coarse_probs geometry differs: {truth.shape} != {coarse_pred.shape}")
+    covered = np.zeros(truth.shape, dtype=np.uint8, order="C")
+    height, width = truth.shape
     for x, y in coordinates:
+        if x < 0 or y < 0 or x + patch_size > width or y + patch_size > height:
+            raise ValueError(f"selected coordinate {(x, y)} with patch_size={patch_size} is outside image shape={truth.shape}")
         covered[y:y + patch_size, x:x + patch_size] = True
-    _, labels = cv2.connectedComponents(truth.astype(np.uint8), connectivity=8)
+    if covered.ndim != 2 or covered.dtype != np.uint8 or not covered.flags.c_contiguous:
+        raise ValueError("selected-region mask must be a C-contiguous 2-D uint8 array")
+    _, labels = cv2.connectedComponents(truth, connectivity=8)
     lesion_count = int(labels.max())
-    hit = lambda label, mask: bool(np.any((labels == label) & mask))
+    hit = lambda label, mask: bool(np.any((labels == label) & (mask != 0)))
     lesion_hits = sum(hit(label, covered) for label in range(1, lesion_count + 1))
     missed = [label for label in range(1, lesion_count + 1) if not hit(label, coarse_pred)]
     missed_hits = sum(hit(label, covered) for label in missed)
     return {
-        "positive_pixel_coverage": float((covered & truth).sum() / truth.sum()) if truth.any() else 1.0,
+        "positive_pixel_coverage": float(((covered != 0) & (truth != 0)).sum() / truth.sum()) if truth.any() else 1.0,
         "lesion_coverage": lesion_hits / lesion_count if lesion_count else 1.0,
         "missed_lesion_coverage": missed_hits / len(missed) if missed else 1.0,
         "retinal_area_coverage": float(covered.mean()),
-        "covered_positive_pixels": int((covered & truth).sum()), "positive_pixels": int(truth.sum()),
+        "covered_positive_pixels": int(((covered != 0) & (truth != 0)).sum()), "positive_pixels": int(truth.sum()),
         "covered_lesions": lesion_hits, "lesions": lesion_count,
         "covered_missed_lesions": missed_hits, "missed_lesions": len(missed),
         "covered_pixels": int(covered.sum()), "pixels": int(covered.size),
@@ -131,16 +155,24 @@ def evaluate_image(record: dict, image_id: str, args: argparse.Namespace) -> lis
     patch_lookup = {tuple(coord): index for index, coord in enumerate(record["coordinates"])}
     if set(candidate_coords) != set(patch_lookup):
         raise ValueError(f"cache candidates and Patch U-Net coordinates differ for {image_id}")
+    coarse = _as_2d(record["coarse_probs"])
+    target = _as_2d(record["target"])
+    if coarse.shape != target.shape:
+        raise ValueError(f"cache geometry mismatch for {image_id}: coarse_probs={tuple(coarse.shape)}, target={tuple(target.shape)}")
+    patches = torch.as_tensor(record["individual_patch_probs"])
+    expected = (len(record["coordinates"]), 1, args.patch_size, args.patch_size)
+    if tuple(patches.shape) != expected:
+        raise ValueError(f"individual_patch_probs for {image_id} must have shape {expected}; got {tuple(patches.shape)}")
     result = []
     for (selector, seed), ranking in rankings(record, args, image_id).items():
         for budget in args.budgets:
             selected = ranking[:min(budget, len(ranking))]
             indices = [patch_lookup[coordinate] for coordinate in selected]
-            patch, _ = weighted_reconstruct(record["coarse_probs"], record["individual_patch_probs"][indices], selected, args.patch_size, args.overlap_weight)
-            diagnostics = coverage_metrics(record["target"], record["coarse_probs"], selected, args.patch_size, args.threshold)
+            patch, _ = weighted_reconstruct(coarse, patches[indices], selected, args.patch_size, args.overlap_weight)
+            diagnostics = coverage_metrics(target, coarse, selected, args.patch_size, args.threshold)
             for alpha in args.fusion_alphas:
                 accumulator = SegmentationMetricsAccumulator(args.threshold)
-                per_image = accumulator.update(fuse_probabilities(record["coarse_probs"], patch, alpha), record["target"])
+                per_image = accumulator.update(fuse_probabilities(coarse, patch, alpha), target)
                 result.append({"selector": selector, "random_seed": seed, "configuration": f"{args.overlap_weight}_a{alpha:g}",
                     "fusion_alpha": alpha, "overlap_weight": args.overlap_weight, "threshold": args.threshold,
                     "requested_budget": budget, "image_id": image_id, "candidate_count": len(candidate_coords),

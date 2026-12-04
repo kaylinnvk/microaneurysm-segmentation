@@ -117,6 +117,10 @@ The cache currently has no FOV mask, so `retinal_area_coverage` is explicitly
 the selected-patch union divided by the full cached image area (not an inferred
 retinal-FOV measurement).
 
+Cached tensors may be `[H,W]` or `[1,H,W]`. The selector comparison converts
+both through the same validated cache helper used by baseline/oracle analysis;
+all OpenCV component masks are then binary, C-contiguous `uint8` `[H,W]` arrays.
+
 ```bash
 cd /124040033/microaneurysm-segmentation
 python scripts/compare_cached_selectors.py \

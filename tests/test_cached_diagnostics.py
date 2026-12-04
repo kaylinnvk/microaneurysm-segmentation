@@ -109,20 +109,23 @@ def test_streamed_script_multiconfig_and_resume(tmp_path):
     assert failed.returncode != 0 and "incompatible" in failed.stderr
 
 
-def test_cached_heuristic_selector_comparison_is_resumable_and_nested(tmp_path):
+@pytest.mark.parametrize("channel_first", [False, True])
+def test_cached_heuristic_selector_comparison_is_resumable_and_nested(tmp_path, channel_first):
     """The deployable selector CLI never needs models or a full cache in RAM."""
     metadata = {"dataset": "synthetic", "patch_size": 2, "patch_threshold": .5}
-    cache = PredictionCache(tmp_path / "cache", metadata)
+    cache = PredictionCache(tmp_path / ("cache_1hw" if channel_first else "cache_hw"), metadata)
     coarse = torch.tensor([[.1, .1, .8, .8], [.1, .1, .8, .8]])
     target = torch.tensor([[0., 0., 1., 0.], [0., 0., 0., 0.]])
     patches = torch.stack((torch.zeros(1, 2, 2), target[:, :2][None], target[:, 2:][None]))
     # Three candidates give random nested prefixes and a probability winner.
     coords = [(0, 0), (1, 0), (2, 0)]
-    cache.save("a", {"coarse_probs": coarse, "patch_probs": coarse, "target": target,
+    cached_coarse = coarse.unsqueeze(0) if channel_first else coarse
+    cached_target = target.unsqueeze(0) if channel_first else target
+    cache.save("a", {"coarse_probs": cached_coarse, "patch_probs": cached_coarse, "target": cached_target,
                      "coordinates": coords, "candidate_coordinates": coords,
                      "individual_patch_probs": patches.float()})
     output = tmp_path / "selectors"
-    command = [sys.executable, "scripts/compare_cached_selectors.py", "--cache-dir", str(tmp_path / "cache"),
+    command = [sys.executable, "scripts/compare_cached_selectors.py", "--cache-dir", str(cache.root),
                "--output-dir", str(output), "--patch-size", "2", "--budgets", "0", "1", "2",
                "--fusion-alphas", "0", "1", "--random-seeds", "42", "--progress-every", "1"]
     subprocess.run(command, check=True, cwd=Path(__file__).parents[1], capture_output=True, text=True)
