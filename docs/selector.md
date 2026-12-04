@@ -110,8 +110,17 @@ python scripts/generate_selector_targets.py `
 
 This writes an NPZ containing features, benefit labels, image-level train and
 validation masks, image IDs, coordinates, fold IDs, and feature names. A
-sidecar JSON records the manifest hash and checkpoint hashes. Existing output
-files are not overwritten.
+sidecar JSON records the manifest hash and checkpoint hashes. The progress bar
+shows completed images and ETA; its status also reports the current fold,
+image, and patch-inference or lesion-labeling progress. Completed image results
+are saved in an adjacent `.parts` directory so rerunning the same command can
+resume after interruption. Resume is allowed only when the manifest, data split
+files, checkpoints, and generation settings match. Existing output files are
+not overwritten. Coarse features are calculated in batches on the selected
+device. Benefit maps are validated and transferred once per image; connected
+components use labels without computing unused region statistics. Exact
+per-patch lesion matching remains on the CPU to preserve the established
+benefit definition.
 
 ## MLP training
 
@@ -129,13 +138,30 @@ valid: [N] boolean
 
 The standardizer is fit using training rows only. It is saved beside the
 model checkpoint so inference uses exactly the same feature scaling.
+The trainer keeps the compact feature and target arrays on the selected
+device for minibatch updates, displays batch progress with epoch loss
+summaries, and atomically saves `best.pt` when validation improves plus a
+resumable `last.pt` after every completed epoch. The last checkpoint includes
+optimizer, history, and random-number-generator state; resume only with the
+same dataset and training settings.
 
 Run:
 
 ```powershell
-python -m src.training.train_selector \
-  --data PATH\TO\benefits.npz \
-  --output-dir outputs\selector
+python -m src.training.train_selector `
+  --data PATH\TO\benefits.npz `
+  --output-dir outputs\selector `
+  --device cuda
+```
+
+Continue an interrupted run from its latest complete epoch:
+
+```powershell
+python -m src.training.train_selector `
+  --data PATH\TO\benefits.npz `
+  --output-dir outputs\selector `
+  --device cuda `
+  --resume outputs\selector\last.pt
 ```
 
 The checkpoint includes:
@@ -199,3 +225,120 @@ Pending real project data:
 - DDR test and IDRiD generalization experiments
 
 No synthetic test data is treated as evidence of segmentation performance.
+
+## AIStation OOF workflow
+
+The fixed-checkpoint helper `scripts/generate_fixed_selector_targets.py`
+produces a development smoke dataset from DDR validation. It is not strict
+OOF data: the available checkpoints were selected using DDR validation. The
+one-image smoke output `outputs/selector/fixed_valid.npz` is only a software
+test and has no separate MLP training image group. Do not train or report the
+MLP from that one-image artifact.
+
+For the research workflow, run these steps on AIStation with CUDA, the
+complete repository, raw DDR data, and the dependencies installed. Use a
+persistent plan directory **beside** the repository, not inside it; the plan
+contains six Git worktrees and model checkpoints.
+
+1. Prepare five OOF folds plus an image-disjoint selector-validation group:
+
+   ```bash
+   python scripts/prepare_oof_folds.py \
+     --root "$PWD" \
+     --output-dir "$HOME/selector_oof_plan" \
+     --folds 5 \
+     --seed 42
+   ```
+
+   The command prints the selector train/validation image counts and the six
+   worktree names. It does not train models.
+
+2. Train both segmentation models for all folds:
+
+   ```bash
+   python scripts/train_selector_oof_models.py \
+     --plan-dir "$HOME/selector_oof_plan"
+   ```
+
+   This trains one coarse and one Patch U-Net in each fold worktree. It uses
+   the existing model-training entry points and the fixed DDR validation split
+   for checkpoint selection; those validation images are excluded from all
+   target-image folds. Each log is saved under
+   `$HOME/selector_oof_plan/logs/`. The command resumes from saved latest
+   checkpoints and preserves completed best checkpoints.
+
+   To run one fold at a time (useful for quotas or disconnected sessions):
+
+   ```bash
+   python scripts/train_selector_oof_models.py \
+     --plan-dir "$HOME/selector_oof_plan" \
+     --fold fold-0
+   ```
+
+   Repeat for `fold-1`, `fold-2`, `fold-3`, `fold-4`, and
+   `selector-validation`.
+
+3. Generate OOF benefit labels:
+
+   ```bash
+   python scripts/generate_selector_targets.py \
+     --root "$PWD" \
+     --fold-manifest "$HOME/selector_oof_plan/oof_folds.json" \
+     --output "$HOME/selector_oof_plan/benefits_ddr_train.npz" \
+     --device cuda \
+     --patch-batch-size 8
+   ```
+
+4. Train the selector:
+
+   ```bash
+   python -m src.training.train_selector \
+     --data "$HOME/selector_oof_plan/benefits_ddr_train.npz" \
+     --output-dir "$HOME/selector_oof_plan/selector_model" \
+     --device cuda
+   ```
+
+5. Download the plan manifest, generated NPZ and JSON sidecar, selector
+   checkpoint, training history, and model-fold logs to the local project.
+   Keep DDR test and IDRiD untouched until the evaluation stage.
+
+This OOF workflow requires training 12 segmentation runs (six folds times two
+models), so it may take substantial GPU time. It is the leakage-safe route;
+the DDR-validation fixed-checkpoint path is a faster development-only
+alternative and must be reported separately.
+
+## Evaluate the trained selector on DDR test
+
+On AIStation, from the repository root and in the training Python environment:
+
+```bash
+PLAN=/124040046/memberD_oof_20261202_corrected
+PY=/124040046/.venvs/dda4220/bin/python
+"$PY" -c 'import numpy as np, torch; print(torch.from_numpy(np.zeros(1, dtype=np.float32))); assert torch.cuda.is_available()'
+"$PY" -m scripts.evaluate_selector \
+  --coarse-checkpoint "$PLAN/runs/coarse/selector-validation/best_dice.pt" \
+  --patch-checkpoint "$PLAN/runs/patch/selector-validation/best.pt" \
+  --selector-checkpoint "$PLAN/selector_model/best.pt" \
+  --dataset ddr --device cuda --budgets 50 100 200 --seed 42 --threshold 0.5 \
+  --output "$PLAN/ddr_test_selector_comparison.csv"
+```
+
+Run the conversion and CUDA check before launching evaluation. AIStation's
+system Python previously loaded a NumPy build incompatible with its PyTorch.
+The explicit interpreter above is the one used for OOF target generation.
+
+Each selector runs the full inference pipeline with the same checkpoints, grid,
+budget, and probability threshold. The random baseline uses one reproducible
+seed per image. The CSV reports pooled Dice and lesion sensitivity, false
+positives per image, actual mean patch count, and synchronized mean inference
+time per image. Timing excludes dataset loading and metric calculation.
+The progress bar shows completed images, the active selector and budget, and
+the estimated time remaining. The runner saves accumulated results atomically
+after each completed image in `ddr_test_selector_comparison.csv.progress.json`.
+To resume after an interruption, rerun the same command with the same output
+path. Only the image in progress needs to be repeated. The final CSV is written
+after all images are complete.
+
+After reviewing the DDR test run, use the same command with `--dataset idrid`
+and `--output "$PLAN/idrid_test_selector_comparison.csv"`. Keep the same
+checkpoints, budgets, and threshold for external evaluation.

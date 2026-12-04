@@ -2,18 +2,21 @@
 
 import hashlib
 import json
+import shutil
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
+from tqdm import tqdm
 
 from src.data_processing.coordinates import restore_probability_map
 from src.data_processing.datasets import RetinalDataset
 from src.data_processing.patches import extract_patch, generate_patch_coordinates
 from src.models.coarse_unet import CoarseUNet
 from src.models.patch_unet import PatchUNet
-from src.selection.benefits import calculate_patch_benefit
+from src.selection.benefits import calculate_patch_benefits_for_patches
 from src.selection.features import FEATURE_NAMES, extract_patch_features, feature_matrix
 from src.training.checkpoints import checkpoint_evaluation_settings
 
@@ -43,9 +46,13 @@ def _load_fold_manifest(path: Path) -> dict[str, Any]:
 
 def _validate_fold_manifest(
     payload: dict[str, Any],
-    dataset_image_ids: set[str],
+    train_image_ids: set[str],
+    selection_image_ids: set[str] | None = None,
 ) -> tuple[dict[str, dict], set[str], set[str]]:
     """Validate OOF provenance and disjoint image-level MLP splits."""
+    allowed_selection_ids = (
+        train_image_ids if selection_image_ids is None else selection_image_ids
+    )
     selector_train_values = payload.get("selector_train_image_ids")
     selector_valid_values = payload.get("selector_valid_image_ids")
     if not isinstance(selector_train_values, list) or not isinstance(
@@ -130,10 +137,15 @@ def _validate_fold_manifest(
                 raise ValueError(
                     f"Fold {name} must declare {model_name}_training_image_ids"
                 )
-            if not (training_ids | selection_ids).issubset(dataset_image_ids):
+            if not training_ids.issubset(train_image_ids):
                 raise ValueError(
-                    f"Fold {name} {model_name} provenance may contain only "
-                    "DDR train image IDs"
+                    f"Fold {name} {model_name}_training_image_ids may contain "
+                    "only DDR train image IDs"
+                )
+            if not selection_ids.issubset(allowed_selection_ids):
+                raise ValueError(
+                    f"Fold {name} {model_name}_selection_image_ids contain "
+                    "unknown DDR image IDs"
                 )
             target_overlap = set(image_ids) & (training_ids | selection_ids)
             if target_overlap:
@@ -144,7 +156,7 @@ def _validate_fold_manifest(
                 )
 
         for image_id in image_ids:
-            if image_id not in dataset_image_ids:
+            if image_id not in train_image_ids:
                 raise ValueError(
                     f"Fold {name} contains non-DDR-train image ID {image_id!r}"
                 )
@@ -161,21 +173,89 @@ def _validate_fold_manifest(
             "Fold assignments must exactly cover selector train/valid IDs; "
             f"missing={sorted(missing)[:5]}, unexpected={sorted(unexpected)[:5]}"
         )
-    if not (selector_train | selector_valid).issubset(dataset_image_ids):
+    if not (selector_train | selector_valid).issubset(train_image_ids):
         raise ValueError("Selector target IDs must all belong to DDR train")
 
     return assigned, selector_train, selector_valid
 
 
-def _read_train_image_ids(root: Path) -> set[str]:
+def _read_split_image_ids(root: Path, split: str) -> set[str]:
     import csv
 
-    manifest = root / "data" / "splits" / "ddr" / "train.csv"
+    manifest = root / "data" / "splits" / "ddr" / f"{split}.csv"
     with manifest.open(newline="", encoding="utf-8") as stream:
         reader = csv.DictReader(stream)
         if "image_id" not in (reader.fieldnames or []):
-            raise ValueError(f"DDR train manifest has no image_id column: {manifest}")
+            raise ValueError(f"DDR {split} manifest has no image_id column: {manifest}")
         return {row["image_id"] for row in reader}
+
+
+def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    temporary_path = path.with_name(path.name + ".tmp")
+    with temporary_path.open("w", encoding="utf-8") as stream:
+        json.dump(payload, stream, indent=2, allow_nan=False)
+        stream.write("\n")
+    temporary_path.replace(path)
+
+
+def _write_image_shard(
+    path: Path,
+    image_id: str,
+    fold_name: str,
+    features: np.ndarray,
+    benefits: np.ndarray,
+    coordinates: list[tuple[int, int]],
+) -> None:
+    temporary_path = path.with_name(path.name + ".tmp")
+    with temporary_path.open("wb") as stream:
+        np.savez_compressed(
+            stream,
+            image_id=np.asarray(image_id),
+            fold_id=np.asarray(fold_name),
+            features=features.astype(np.float32, copy=False),
+            benefits=benefits.astype(np.float32, copy=False),
+            coordinates=np.asarray(coordinates, dtype=np.int32),
+        )
+    temporary_path.replace(path)
+
+
+def _append_image_shard(
+    path: Path,
+    expected_image_id: str,
+    expected_fold_name: str,
+    records_features: list[np.ndarray],
+    records_benefits: list[np.ndarray],
+    records_image_ids: list[str],
+    records_coordinates: list[tuple[int, int]],
+    records_fold_ids: list[str],
+) -> None:
+    with np.load(path, allow_pickle=False) as shard:
+        image_id = str(shard["image_id"].item())
+        fold_name = str(shard["fold_id"].item())
+        features = shard["features"]
+        benefits = shard["benefits"]
+        coordinates = shard["coordinates"]
+
+    if image_id != expected_image_id or fold_name != expected_fold_name:
+        raise ValueError(f"Partial target shard does not match its assignment: {path}")
+    candidate_count = len(benefits)
+    if (
+        candidate_count == 0
+        or benefits.shape != (candidate_count,)
+        or features.shape != (candidate_count, len(FEATURE_NAMES))
+        or coordinates.shape != (candidate_count, 2)
+        or not np.isfinite(features).all()
+        or not np.isfinite(benefits).all()
+    ):
+        raise ValueError(f"Partial target shard has invalid array shapes: {path}")
+
+    records_features.append(features.astype(np.float32, copy=False))
+    records_benefits.append(benefits.astype(np.float32, copy=False))
+    records_image_ids.extend([image_id] * candidate_count)
+    records_coordinates.extend(
+        (int(x), int(y)) for x, y in coordinates.tolist()
+    )
+    records_fold_ids.extend([fold_name] * candidate_count)
 
 
 def _load_coarse_checkpoint(path: Path, device: torch.device):
@@ -225,6 +305,7 @@ def _infer_one_image(
     device: torch.device,
     lambda_fp: float,
     lesion_threshold: float,
+    progress_callback: Callable[[str, int, int], None] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, list[tuple[int, int]]]:
     if coarse_sample["image_id"] != original_sample["image_id"]:
         raise ValueError("Coarse/original dataset image ordering differs")
@@ -233,17 +314,19 @@ def _infer_one_image(
     if coarse_logits.shape != (1, 1, *coarse_sample["image"].shape[-2:]):
         raise ValueError("Unexpected coarse checkpoint output shape")
     coarse_probabilities = restore_probability_map(
-        torch.sigmoid(coarse_logits.float())[0].cpu(),
+        torch.sigmoid(coarse_logits.float())[0],
         coarse_sample["metadata"],
     )
 
-    image = original_sample["image"]
+    image = original_sample["image"].to(device)
     target = original_sample["mask"]
     coordinates = generate_patch_coordinates(
         tuple(image.shape[-2:]),
         patch_size=patch_size,
         stride=stride,
     )
+    if progress_callback is not None:
+        progress_callback("features", 0, len(coordinates))
     features = feature_matrix(
         extract_patch_features(
             coarse_probabilities,
@@ -251,8 +334,12 @@ def _infer_one_image(
             patch_size=patch_size,
         )
     )
+    if progress_callback is not None:
+        progress_callback("features", len(coordinates), len(coordinates))
 
     refined_probabilities = []
+    report_every = max(1, (len(coordinates) + 3) // 4)
+    next_report = report_every
     for start in range(0, len(coordinates), patch_batch_size):
         batch_coordinates = coordinates[start : start + patch_batch_size]
         patches = torch.stack(
@@ -266,22 +353,30 @@ def _infer_one_image(
         if tuple(logits.shape) != expected:
             raise ValueError("Unexpected Patch U-Net checkpoint output shape")
         refined_probabilities.append(torch.sigmoid(logits.float()).cpu())
+        processed = start + len(batch_coordinates)
+        if progress_callback is not None and (
+            processed >= next_report or processed == len(coordinates)
+        ):
+            progress_callback("patch inference", processed, len(coordinates))
+            next_report = processed + report_every
 
     patch_predictions = torch.cat(refined_probabilities, dim=0)
-    benefits = []
-    for prediction, (x, y) in zip(patch_predictions, coordinates):
-        region = (slice(y, y + patch_size), slice(x, x + patch_size))
-        benefit = calculate_patch_benefit(
-            coordinate=(x, y),
-            coarse_probabilities=coarse_probabilities[:, region[0], region[1]],
-            refined_probabilities=prediction,
-            target=target[:, region[0], region[1]],
-            lambda_fp=lambda_fp,
-            threshold=lesion_threshold,
-        )
-        benefits.append(benefit)
+    benefits = calculate_patch_benefits_for_patches(
+        coarse_probabilities=coarse_probabilities.cpu(),
+        refined_probabilities=patch_predictions,
+        target=target,
+        coordinates=coordinates,
+        patch_size=patch_size,
+        lambda_fp=lambda_fp,
+        threshold=lesion_threshold,
+        progress_callback=(
+            None
+            if progress_callback is None
+            else lambda done, total: progress_callback("lesion labels", done, total)
+        ),
+    )
     return (
-        features,
+        features.cpu(),
         torch.tensor(
             [benefit.benefit for benefit in benefits],
             dtype=torch.float32,
@@ -308,9 +403,15 @@ def generate_selector_target_dataset(
     manifest_path = Path(fold_manifest_path).resolve()
     output = Path(output_path).resolve()
     metadata_path = output.with_suffix(output.suffix + ".json")
-    if output.exists() or metadata_path.exists():
+    parts_dir = output.with_name(output.name + ".parts")
+    if output.exists() and metadata_path.exists():
         raise FileExistsError(
             f"Refusing to overwrite existing selector targets or metadata: {output}"
+        )
+    if (output.exists() or metadata_path.exists()) and not parts_dir.is_dir():
+        raise FileExistsError(
+            "An incomplete selector target output exists without resumable image "
+            f"shards: {output}"
         )
     if patch_batch_size <= 0:
         raise ValueError("patch_batch_size must be positive")
@@ -320,10 +421,14 @@ def generate_selector_target_dataset(
         raise ValueError("lesion_threshold must be between 0 and 1")
 
     manifest = _load_fold_manifest(manifest_path)
-    train_image_ids = _read_train_image_ids(root)
+    train_split_path = root / "data" / "splits" / "ddr" / "train.csv"
+    valid_split_path = root / "data" / "splits" / "ddr" / "valid.csv"
+    train_image_ids = _read_split_image_ids(root, "train")
+    valid_image_ids = _read_split_image_ids(root, "valid")
     assigned, selector_train_ids, selector_valid_ids = _validate_fold_manifest(
         manifest,
         train_image_ids,
+        train_image_ids | valid_image_ids,
     )
 
     if str(device) == "auto":
@@ -345,97 +450,239 @@ def generate_selector_target_dataset(
     coarse_datasets: dict[tuple[int, int], RetinalDataset] = {}
 
     lambda_fp = float(lambda_fp)
-    records_features = []
-    records_benefits = []
-    records_image_ids = []
-    records_coordinates = []
-    records_fold_ids = []
-    checkpoint_records = {}
-    patch_geometry = None
     image_order = sorted(assigned)
-
-    for fold_name in dict.fromkeys(
+    fold_names = dict.fromkeys(
         assigned[image_id]["name"] for image_id in image_order
-    ):
-        fold = next(fold for fold in manifest["folds"] if fold["name"] == fold_name)
+    )
+    fold_image_ids_by_name = {
+        fold_name: [
+            image_id
+            for image_id in image_order
+            if assigned[image_id]["name"] == fold_name
+        ]
+        for fold_name in fold_names
+    }
+    processing_order = [
+        image_id
+        for fold_name in fold_names
+        for image_id in fold_image_ids_by_name[fold_name]
+    ]
+    folds_by_name = {fold["name"]: fold for fold in manifest["folds"]}
+    checkpoint_records = {}
+    for fold_name in fold_names:
+        fold = folds_by_name[fold_name]
         coarse_path = _resolve_path(fold["coarse_checkpoint"], manifest_path.parent)
         patch_path = _resolve_path(fold["patch_checkpoint"], manifest_path.parent)
         if not coarse_path.is_file() or not patch_path.is_file():
             raise FileNotFoundError(
                 f"Missing fold checkpoints: coarse={coarse_path}, patch={patch_path}"
             )
-
-        coarse_model, image_size, _ = _load_coarse_checkpoint(
-            coarse_path,
-            target_device,
-        )
-        patch_model, patch_settings, _ = _load_patch_checkpoint(
-            patch_path,
-            target_device,
-        )
-        patch_size = patch_settings["patch_size"]
-        stride = patch_settings["stride"]
-        current_geometry = (patch_size, stride)
-        if patch_geometry is None:
-            patch_geometry = current_geometry
-        elif current_geometry != patch_geometry:
-            raise ValueError(
-                "All OOF folds must use identical Patch U-Net patch size and stride"
-            )
         checkpoint_records[fold_name] = {
             "coarse_checkpoint": str(coarse_path),
             "coarse_sha256": _sha256(coarse_path),
             "patch_checkpoint": str(patch_path),
             "patch_sha256": _sha256(patch_path),
-            "coarse_image_size": list(image_size),
-            "patch_size": patch_size,
-            "stride": stride,
         }
 
-        fold_image_ids = [
-            image_id
-            for image_id in image_order
-            if assigned[image_id]["name"] == fold_name
-        ]
-        if image_size not in coarse_datasets:
-            coarse_datasets[image_size] = RetinalDataset(
-                "ddr",
-                "train",
-                mode="coarse",
-                image_size=image_size,
-                root=root,
-                include_original_mask=True,
-            )
-            coarse_ids = [
-                row["image_id"] for row in coarse_datasets[image_size].samples
-            ]
-            original_ids = [row["image_id"] for row in original_dataset.samples]
-            if coarse_ids != original_ids:
-                raise RuntimeError("Coarse and original DDR train manifests differ")
-
-        for image_id in fold_image_ids:
-            index = index_by_id[image_id]
-            coarse_sample = coarse_datasets[image_size][index]
-            original_sample = original_dataset[index]
-            features, benefits, coordinates = _infer_one_image(
-                coarse_model,
-                coarse_sample,
-                original_sample,
-                patch_model,
-                patch_size,
-                stride,
-                patch_batch_size,
-                target_device,
-                lambda_fp,
-                lesion_threshold,
-            )
-            records_features.append(features.numpy())
-            records_benefits.append(benefits.numpy())
-            records_image_ids.extend([image_id] * len(coordinates))
-            records_coordinates.extend(coordinates)
-            records_fold_ids.extend([fold_name] * len(coordinates))
-
     output.parent.mkdir(parents=True, exist_ok=True)
+    state_path = parts_dir / "state.json"
+    shard_paths = {
+        image_id: parts_dir / f"{index:06d}.npz"
+        for index, image_id in enumerate(image_order)
+    }
+    run_state = {
+        "format": "selector-target-shards-v1",
+        "root": str(root),
+        "manifest_sha256": _sha256(manifest_path),
+        "train_split_sha256": _sha256(train_split_path),
+        "valid_split_sha256": _sha256(valid_split_path),
+        "checkpoints": checkpoint_records,
+        "device": str(target_device),
+        "patch_batch_size": patch_batch_size,
+        "lambda_fp": lambda_fp,
+        "lesion_threshold": lesion_threshold,
+    }
+    if parts_dir.exists():
+        if not state_path.is_file():
+            raise RuntimeError(
+                f"Partial target directory has no state file: {parts_dir}"
+            )
+        with state_path.open(encoding="utf-8") as stream:
+            saved_state = json.load(stream)
+        if saved_state != run_state:
+            raise ValueError(
+                "Partial target state does not match this run's inputs/settings: "
+                f"{parts_dir}"
+            )
+    else:
+        parts_dir.mkdir(parents=True)
+        _write_json_atomic(state_path, run_state)
+
+    known_shards = {path.name for path in shard_paths.values()}
+    unexpected_shards = {
+        path.name
+        for path in parts_dir.glob("*.npz")
+        if path.name not in known_shards
+    }
+    if unexpected_shards:
+        raise ValueError(
+            f"Unexpected partial target shards in {parts_dir}: "
+            f"{sorted(unexpected_shards)}"
+        )
+
+    records_features: list[np.ndarray] = []
+    records_benefits: list[np.ndarray] = []
+    records_image_ids: list[str] = []
+    records_coordinates: list[tuple[int, int]] = []
+    records_fold_ids: list[str] = []
+    completed_ids = set()
+    for image_id in processing_order:
+        shard_path = shard_paths[image_id]
+        if shard_path.is_file():
+            fold_name = assigned[image_id]["name"]
+            _append_image_shard(
+                shard_path,
+                image_id,
+                fold_name,
+                records_features,
+                records_benefits,
+                records_image_ids,
+                records_coordinates,
+                records_fold_ids,
+            )
+            completed_ids.add(image_id)
+
+    if (
+        (output.exists() or metadata_path.exists())
+        and len(completed_ids) != len(image_order)
+    ):
+        raise RuntimeError(
+            "A partial final output exists, but not all image shards are complete; "
+            "refusing to overwrite it"
+        )
+
+    patch_geometry = None
+    progress = tqdm(
+        total=len(image_order),
+        initial=len(completed_ids),
+        desc="Generating OOF selector targets",
+        unit="image",
+        disable=False,
+        mininterval=5.0,
+    )
+    tqdm.write(
+        f"Image shards: {len(completed_ids)}/{len(image_order)} complete; "
+        f"using {target_device}"
+    )
+    try:
+        for fold_name in fold_names:
+            coarse_path = Path(checkpoint_records[fold_name]["coarse_checkpoint"])
+            patch_path = Path(checkpoint_records[fold_name]["patch_checkpoint"])
+            coarse_model, image_size, _ = _load_coarse_checkpoint(
+                coarse_path,
+                target_device,
+            )
+            patch_model, patch_settings, _ = _load_patch_checkpoint(
+                patch_path,
+                target_device,
+            )
+            patch_size = patch_settings["patch_size"]
+            stride = patch_settings["stride"]
+            current_geometry = (patch_size, stride)
+            if patch_geometry is None:
+                patch_geometry = current_geometry
+            elif current_geometry != patch_geometry:
+                raise ValueError(
+                    "All OOF folds must use identical Patch U-Net patch size and stride"
+                )
+            checkpoint_records[fold_name].update(
+                {
+                    "coarse_image_size": list(image_size),
+                    "patch_size": patch_size,
+                    "stride": stride,
+                }
+            )
+
+            fold_image_ids = fold_image_ids_by_name[fold_name]
+            if image_size not in coarse_datasets:
+                coarse_datasets[image_size] = RetinalDataset(
+                    "ddr",
+                    "train",
+                    mode="coarse",
+                    image_size=image_size,
+                    root=root,
+                    include_original_mask=True,
+                )
+                coarse_ids = [
+                    row["image_id"] for row in coarse_datasets[image_size].samples
+                ]
+                original_ids = [
+                    row["image_id"] for row in original_dataset.samples
+                ]
+                if coarse_ids != original_ids:
+                    raise RuntimeError(
+                        "Coarse and original DDR train manifests differ"
+                    )
+
+            for image_id in fold_image_ids:
+                if image_id in completed_ids:
+                    continue
+                index = index_by_id[image_id]
+                coarse_sample = coarse_datasets[image_size][index]
+                original_sample = original_dataset[index]
+
+                def report_image_progress(
+                    stage: str,
+                    done: int,
+                    total: int,
+                    current_fold: str = fold_name,
+                    current_image: str = image_id,
+                ) -> None:
+                    progress.set_postfix(
+                        fold=current_fold,
+                        image=current_image,
+                        stage=f"{stage} {done}/{total}",
+                    )
+
+                features, benefits, coordinates = _infer_one_image(
+                    coarse_model,
+                    coarse_sample,
+                    original_sample,
+                    patch_model,
+                    patch_size,
+                    stride,
+                    patch_batch_size,
+                    target_device,
+                    lambda_fp,
+                    lesion_threshold,
+                    progress_callback=report_image_progress,
+                )
+                feature_values = features.numpy()
+                benefit_values = benefits.numpy()
+                shard_path = shard_paths[image_id]
+                _write_image_shard(
+                    shard_path,
+                    image_id,
+                    fold_name,
+                    feature_values,
+                    benefit_values,
+                    coordinates,
+                )
+                records_features.append(feature_values)
+                records_benefits.append(benefit_values)
+                records_image_ids.extend([image_id] * len(coordinates))
+                records_coordinates.extend(coordinates)
+                records_fold_ids.extend([fold_name] * len(coordinates))
+                completed_ids.add(image_id)
+                progress.set_postfix(
+                    fold=fold_name,
+                    image=image_id,
+                    stage=f"saved {len(completed_ids)}/{len(image_order)}",
+                )
+                progress.update()
+    finally:
+        progress.close()
+
     train_mask = np.asarray(
         [image_id in selector_train_ids for image_id in records_image_ids], dtype=bool
     )
@@ -443,7 +690,24 @@ def generate_selector_target_dataset(
         [image_id in selector_valid_ids for image_id in records_image_ids], dtype=bool
     )
 
-    with output.open("wb") as stream:
+    metadata = {
+        "dataset": "ddr",
+        "split": "train",
+        "target_generation": "out_of_fold",
+        "manifest_path": str(manifest_path),
+        "manifest_sha256": run_state["manifest_sha256"],
+        "image_count": len(set(records_image_ids)),
+        "candidate_count": len(records_image_ids),
+        "feature_names": list(FEATURE_NAMES),
+        "lambda_fp": lambda_fp,
+        "lesion_threshold": lesion_threshold,
+        "selector_train_images": len(selector_train_ids),
+        "selector_valid_images": len(selector_valid_ids),
+        "folds": checkpoint_records,
+    }
+    temporary_output = output.with_name(output.name + ".tmp")
+    temporary_metadata = metadata_path.with_name(metadata_path.name + ".tmp")
+    with temporary_output.open("wb") as stream:
         np.savez_compressed(
             stream,
             features=np.concatenate(records_features).astype(np.float32),
@@ -455,22 +719,8 @@ def generate_selector_target_dataset(
             fold_ids=np.asarray(records_fold_ids, dtype=str),
             feature_names=np.asarray(FEATURE_NAMES, dtype=str),
         )
-
-    metadata = {
-        "dataset": "ddr",
-        "split": "train",
-        "target_generation": "out_of_fold",
-        "manifest_path": str(manifest_path),
-        "manifest_sha256": _sha256(manifest_path),
-        "image_count": len(set(records_image_ids)),
-        "candidate_count": len(records_image_ids),
-        "feature_names": list(FEATURE_NAMES),
-        "lambda_fp": lambda_fp,
-        "lesion_threshold": lesion_threshold,
-        "selector_train_images": len(selector_train_ids),
-        "selector_valid_images": len(selector_valid_ids),
-        "folds": checkpoint_records,
-    }
-    with metadata_path.open("w", encoding="utf-8") as stream:
-        json.dump(metadata, stream, indent=2, allow_nan=False)
+    _write_json_atomic(temporary_metadata, metadata)
+    temporary_output.replace(output)
+    temporary_metadata.replace(metadata_path)
+    shutil.rmtree(parts_dir)
     return metadata

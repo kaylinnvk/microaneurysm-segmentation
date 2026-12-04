@@ -4,6 +4,7 @@ import torch
 from src.selection.benefits import (
     calculate_patch_benefit,
     calculate_patch_benefit_grid,
+    calculate_patch_benefits_for_patches,
     lesion_counts,
 )
 
@@ -104,6 +105,43 @@ def test_benefit_grid_slices_exact_regions():
     assert benefits[0].benefit == 0.0
     assert benefits[1].benefit == 1.0
     assert benefits[1].coordinate == (4, 4)
+
+
+def test_batched_patch_benefits_match_individual_calculation():
+    coarse = torch.zeros((1, 12, 12))
+    coarse[:, 3:5, 3:5] = 0.9
+    target = torch.zeros((1, 12, 12))
+    target[:, 3:5, 3:5] = 1
+    coordinates = [(0, 0), (2, 2), (6, 6)]
+    refined = torch.zeros((len(coordinates), 1, 4, 4))
+    refined[1, 0, 1:3, 1:3] = 0.9
+    refined[2, 0, 0:2, 0:2] = 0.9
+    progress = []
+
+    actual = calculate_patch_benefits_for_patches(
+        coarse,
+        refined,
+        target,
+        coordinates,
+        patch_size=4,
+        lambda_fp=1.5,
+        progress_callback=lambda done, total: progress.append((done, total)),
+    )
+    expected = []
+    for prediction, (x, y) in zip(refined, coordinates):
+        region = (slice(y, y + 4), slice(x, x + 4))
+        expected.append(
+            calculate_patch_benefit(
+                (x, y),
+                coarse[:, region[0], region[1]],
+                prediction,
+                target[:, region[0], region[1]],
+                lambda_fp=1.5,
+            )
+        )
+
+    assert actual == expected
+    assert progress[-1] == (3, 3)
 
 
 @pytest.mark.parametrize("lambda_fp", [-1.0, float("nan")])

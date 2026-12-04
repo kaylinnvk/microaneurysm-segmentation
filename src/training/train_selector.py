@@ -1,12 +1,13 @@
 """Train the learned benefit-aware patch selector."""
 
 import argparse
+import hashlib
 import random
 from pathlib import Path
 
 import numpy as np
 import torch
-from torch.utils.data import DataLoader, TensorDataset
+from tqdm import tqdm
 
 from src.models.selector import (
     BenefitMLP,
@@ -24,6 +25,76 @@ def seed_all(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
+def _data_fingerprint(
+    features: torch.Tensor,
+    targets: torch.Tensor,
+    train_indices: np.ndarray,
+    valid_indices: np.ndarray,
+) -> str:
+    digest = hashlib.sha256()
+    arrays = (
+        features.detach().cpu().contiguous().numpy(),
+        targets.detach().cpu().contiguous().numpy(),
+        np.asarray(train_indices, dtype=np.int64),
+        np.asarray(valid_indices, dtype=np.int64),
+    )
+    for array in arrays:
+        contiguous = np.ascontiguousarray(array)
+        digest.update(contiguous.dtype.str.encode("ascii"))
+        digest.update(repr(contiguous.shape).encode("ascii"))
+        digest.update(contiguous.tobytes())
+    return digest.hexdigest()
+
+
+def _rng_state(generator: torch.Generator) -> dict:
+    return {
+        "python": random.getstate(),
+        "numpy": np.random.get_state(),
+        "torch_cpu": torch.get_rng_state(),
+        "torch_cuda": (
+            torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+        ),
+        "generator": generator.get_state(),
+    }
+
+
+def _restore_rng_state(state: dict, generator: torch.Generator) -> None:
+    random.setstate(state["python"])
+    np.random.set_state(state["numpy"])
+    torch.set_rng_state(state["torch_cpu"].cpu())
+    if state["torch_cuda"] is not None and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all(
+            [value.cpu() for value in state["torch_cuda"]]
+        )
+    generator.set_state(state["generator"].cpu())
+
+
+def _atomic_torch_save(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    torch.save(payload, temporary)
+    temporary.replace(path)
+
+
+def _atomic_selector_save(
+    path: Path,
+    model: BenefitMLP,
+    scaler: FeatureStandardizer,
+    config: dict,
+    history: dict,
+) -> None:
+    temporary = path.with_name(path.name + ".tmp")
+    save_selector_checkpoint(
+        temporary,
+        model,
+        scaler,
+        FEATURE_NAMES,
+        config,
+        history,
+    )
+    temporary.replace(path)
+
+
 def train_selector(
     features: torch.Tensor,
     targets: torch.Tensor,
@@ -38,6 +109,9 @@ def train_selector(
     patience: int = 10,
     seed: int = 42,
     device: str | torch.device = "cpu",
+    checkpoint_dir: str | Path | None = None,
+    resume_from: str | Path | None = None,
+    show_progress: bool = False,
 ) -> tuple[BenefitMLP, FeatureStandardizer, dict]:
     """Train and return the best validation checkpoint state.
 
@@ -46,8 +120,8 @@ def train_selector(
     """
     seed_all(seed)
 
-    features = torch.as_tensor(features).detach().float()
-    targets = torch.as_tensor(targets).detach().float().flatten()
+    features = torch.as_tensor(features).detach().float().cpu()
+    targets = torch.as_tensor(targets).detach().float().flatten().cpu()
     if features.ndim != 2:
         raise ValueError("features must have shape [N,F]")
     if targets.shape != (features.shape[0],):
@@ -81,6 +155,8 @@ def train_selector(
     scaler = FeatureStandardizer().fit(train_features)
     train_features = scaler.transform(train_features)
     valid_features = scaler.transform(valid_features)
+    best_scaler = FeatureStandardizer()
+    best_scaler.load_state_dict(scaler.state_dict())
 
     torch_device = torch.device(
         device if str(device) != "auto"
@@ -99,12 +175,10 @@ def train_selector(
     criterion = torch.nn.MSELoss()
 
     generator = torch.Generator().manual_seed(seed)
-    train_loader = DataLoader(
-        TensorDataset(train_features, train_targets),
-        batch_size=batch_size,
-        shuffle=True,
-        generator=generator,
-    )
+    train_features = train_features.to(torch_device)
+    train_targets = train_targets.to(torch_device)
+    valid_features = valid_features.to(torch_device)
+    valid_targets = valid_targets.to(torch_device)
 
     history = {
         "train_loss": [],
@@ -112,65 +186,154 @@ def train_selector(
         "epoch": [],
     }
     best_model = None
-    best_scaler = None
     best_loss = float("inf")
     best_epoch = 0
     stale_epochs = 0
 
-    for epoch in range(1, epochs + 1):
-        model.train()
-        train_loss_total = 0.0
-        train_examples = 0
+    training_config = {
+        "hidden_sizes": tuple(hidden_sizes),
+        "dropout": float(dropout),
+        "learning_rate": float(learning_rate),
+        "weight_decay": float(weight_decay),
+        "batch_size": int(batch_size),
+        "epochs": int(epochs),
+        "patience": int(patience),
+        "seed": int(seed),
+        "data_fingerprint": _data_fingerprint(
+            features, targets, train_indices, valid_indices
+        ),
+    }
+    checkpoint_path = (
+        Path(checkpoint_dir) if checkpoint_dir is not None else None
+    )
+    if resume_from is not None and checkpoint_path is None:
+        checkpoint_path = Path(resume_from).parent
 
-        for batch_features, batch_targets in train_loader:
-            batch_features = batch_features.to(torch_device)
-            batch_targets = batch_targets.to(torch_device)
-            optimizer.zero_grad(set_to_none=True)
-            predictions = model(batch_features)
-            loss = criterion(predictions, batch_targets)
-            if not torch.isfinite(loss).item():
-                raise RuntimeError("Non-finite training loss")
-            loss.backward()
-            optimizer.step()
-            train_loss_total += loss.detach().item() * len(batch_targets)
-            train_examples += len(batch_targets)
-
-        model.eval()
-        with torch.no_grad():
-            valid_predictions = model(valid_features.to(torch_device))
-            valid_loss = criterion(
-                valid_predictions,
-                valid_targets.to(torch_device),
-            ).item()
-
-        train_loss = train_loss_total / max(train_examples, 1)
-        history["epoch"].append(epoch)
-        history["train_loss"].append(float(train_loss))
-        history["valid_loss"].append(float(valid_loss))
-
-        if valid_loss < best_loss:
-            best_loss = valid_loss
-            best_epoch = epoch
-            stale_epochs = 0
-            best_model = {
-                key: value.detach().cpu().clone()
-                for key, value in model.state_dict().items()
-            }
-            best_scaler = FeatureStandardizer()
-            best_scaler.load_state_dict(scaler.state_dict())
-        else:
-            stale_epochs += 1
-
+    start_epoch = 1
+    if resume_from is not None:
+        checkpoint = torch.load(
+            Path(resume_from),
+            map_location="cpu",
+            weights_only=False,
+        )
+        if checkpoint.get("training_config") != training_config:
+            raise ValueError(
+                "Resume checkpoint does not match the data or training settings"
+            )
+        model.load_state_dict(checkpoint["model_state_dict"])
+        optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+        scaler.load_state_dict(checkpoint["scaler"])
+        history = checkpoint["history"]
+        best_model = checkpoint["best_model_state_dict"]
+        best_loss = float(checkpoint["best_loss"])
+        best_epoch = int(checkpoint["best_epoch"])
+        stale_epochs = int(checkpoint["stale_epochs"])
+        start_epoch = int(checkpoint["epoch"]) + 1
         if stale_epochs >= patience:
-            break
+            start_epoch = epochs + 1
+        _restore_rng_state(checkpoint["rng_state"], generator)
 
-    if best_model is None or best_scaler is None:
+    steps_per_epoch = (len(train_features) + batch_size - 1) // batch_size
+    progress = tqdm(
+        total=epochs * steps_per_epoch,
+        initial=(start_epoch - 1) * steps_per_epoch,
+        desc="Training selector",
+        unit="batch",
+        disable=not show_progress,
+        mininterval=5,
+    )
+
+    try:
+        for epoch in range(start_epoch, epochs + 1):
+            model.train()
+            order = torch.randperm(
+                len(train_features), generator=generator
+            ).to(torch_device)
+            train_loss_total = torch.zeros((), device=torch_device)
+
+            for start in range(0, len(train_features), batch_size):
+                batch_indices = order[start : start + batch_size]
+                batch_features = train_features.index_select(0, batch_indices)
+                batch_targets = train_targets.index_select(0, batch_indices)
+                optimizer.zero_grad(set_to_none=True)
+                predictions = model(batch_features, check_finite=False)
+                loss = criterion(predictions, batch_targets)
+                loss.backward()
+                optimizer.step()
+                train_loss_total.add_(loss.detach() * len(batch_targets))
+                progress.update()
+
+            model.eval()
+            with torch.no_grad():
+                valid_predictions = model(valid_features, check_finite=False)
+                valid_loss_tensor = criterion(valid_predictions, valid_targets)
+
+            train_loss = (train_loss_total / len(train_features)).item()
+            valid_loss = valid_loss_tensor.item()
+            if not np.isfinite(train_loss) or not np.isfinite(valid_loss):
+                raise RuntimeError("Non-finite selector training or validation loss")
+
+            history["epoch"].append(epoch)
+            history["train_loss"].append(float(train_loss))
+            history["valid_loss"].append(float(valid_loss))
+
+            is_best = valid_loss < best_loss
+            if is_best:
+                best_loss = valid_loss
+                best_epoch = epoch
+                stale_epochs = 0
+                best_model = {
+                    key: value.detach().cpu().clone()
+                    for key, value in model.state_dict().items()
+                }
+            else:
+                stale_epochs += 1
+
+            history["best_epoch"] = best_epoch
+            history["best_valid_loss"] = best_loss
+            progress.set_postfix(
+                epoch=f"{epoch}/{epochs}",
+                train_loss=f"{train_loss:.5g}",
+                valid_loss=f"{valid_loss:.5g}",
+                best_epoch=best_epoch,
+            )
+
+            if checkpoint_path is not None:
+                if is_best:
+                    _atomic_selector_save(
+                        checkpoint_path / "best.pt",
+                        model,
+                        scaler,
+                        training_config,
+                        history,
+                    )
+                _atomic_torch_save(
+                    checkpoint_path / "last.pt",
+                    {
+                        "epoch": epoch,
+                        "model_state_dict": model.state_dict(),
+                        "optimizer_state_dict": optimizer.state_dict(),
+                        "scaler": scaler.state_dict(),
+                        "training_config": training_config,
+                        "history": history,
+                        "best_model_state_dict": best_model,
+                        "best_loss": best_loss,
+                        "best_epoch": best_epoch,
+                        "stale_epochs": stale_epochs,
+                        "rng_state": _rng_state(generator),
+                    },
+                )
+
+            if stale_epochs >= patience:
+                break
+    finally:
+        progress.close()
+
+    if best_model is None:
         raise RuntimeError("Training did not produce a valid model")
 
     model.load_state_dict(best_model)
     model = model.cpu()
-    history["best_epoch"] = best_epoch
-    history["best_valid_loss"] = best_loss
     return model, best_scaler, history
 
 
@@ -211,6 +374,11 @@ def main() -> None:
     parser.add_argument("--patience", type=int, default=10)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default="auto")
+    parser.add_argument(
+        "--resume",
+        default=None,
+        help="Resume from a compatible last.pt checkpoint",
+    )
     args = parser.parse_args()
 
     hidden_sizes = tuple(
@@ -224,6 +392,14 @@ def main() -> None:
     features, targets, train_indices, valid_indices = load_npz_training_data(
         args.data
     )
+    output = Path(args.output_dir)
+    if args.resume is None and (
+        (output / "best.pt").exists() or (output / "last.pt").exists()
+    ):
+        parser.error(
+            f"{output} already contains selector checkpoints; use --resume "
+            "with last.pt or choose a new output directory"
+        )
     model, scaler, history = train_selector(
         features,
         targets,
@@ -238,14 +414,15 @@ def main() -> None:
         patience=args.patience,
         seed=args.seed,
         device=args.device,
+        checkpoint_dir=output,
+        resume_from=args.resume,
+        show_progress=True,
     )
 
-    output = Path(args.output_dir)
-    save_selector_checkpoint(
+    _atomic_selector_save(
         output / "best.pt",
         model,
         scaler,
-        FEATURE_NAMES,
         {
             "seed": args.seed,
             "hidden_sizes": hidden_sizes,
@@ -258,12 +435,17 @@ def main() -> None:
         },
         history,
     )
-    np.savez(
-        output / "training_history.npz",
-        **{
-            key: np.asarray(value)
-            for key, value in history.items()
-        },
+    history_temporary = output / "training_history.npz.tmp"
+    with history_temporary.open("wb") as stream:
+        np.savez(
+            stream,
+            **{
+                key: np.asarray(value)
+                for key, value in history.items()
+            },
+        )
+    history_temporary.replace(
+        output / "training_history.npz"
     )
     print(
         f"Saved selector checkpoint to {output / 'best.pt'} "

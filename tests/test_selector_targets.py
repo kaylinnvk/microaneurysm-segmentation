@@ -8,6 +8,7 @@ from PIL import Image
 
 from src.models.coarse_unet import CoarseUNet
 from src.models.patch_unet import PatchUNet
+from src.training import selector_targets
 from src.training.selector_targets import (
     _validate_fold_manifest,
     generate_selector_target_dataset,
@@ -53,6 +54,51 @@ def test_oof_manifest_requires_image_disjointness_and_group_roles():
     assert valid_ids == {"heldout-b"}
 
 
+def test_oof_manifest_accepts_ddr_valid_checkpoint_selection_ids():
+    fold = _fold(
+        ["heldout-a", "heldout-b"],
+        ["train-1"],
+        ["valid-1"],
+        ["train-1"],
+        ["valid-1"],
+    )
+    payload = {
+        "folds": [fold],
+        "selector_train_image_ids": ["heldout-a"],
+        "selector_valid_image_ids": ["heldout-b"],
+    }
+
+    assigned, _, _ = _validate_fold_manifest(
+        payload,
+        {"heldout-a", "heldout-b", "train-1"},
+        {"valid-1"},
+    )
+
+    assert assigned["heldout-a"] is fold
+
+
+def test_oof_manifest_rejects_unknown_checkpoint_selection_ids():
+    fold = _fold(
+        ["heldout-a"],
+        ["train-1"],
+        ["not-in-ddr"],
+        ["train-1"],
+        [],
+    )
+    payload = {
+        "folds": [fold],
+        "selector_train_image_ids": ["heldout-a"],
+        "selector_valid_image_ids": ["heldout-b"],
+    }
+
+    with pytest.raises(ValueError, match="unknown DDR image IDs"):
+        _validate_fold_manifest(
+            payload,
+            {"heldout-a", "heldout-b", "train-1"},
+            {"valid-1"},
+        )
+
+
 def test_oof_manifest_rejects_target_used_for_training_or_selection():
     fold = _fold(
         ["heldout-a"],
@@ -91,7 +137,11 @@ def test_oof_manifest_rejects_duplicate_or_missing_assignment():
         )
 
 
-def test_generate_targets_end_to_end_with_synthetic_data(tmp_path):
+def test_generate_targets_end_to_end_with_synthetic_data(
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
     root = tmp_path / "project"
     image_dir = root / "data" / "raw" / "ddr" / "images" / "train"
     mask_dir = root / "data" / "raw" / "ddr" / "masks" / "train" / "microaneurysms"
@@ -124,6 +174,26 @@ def test_generate_targets_end_to_end_with_synthetic_data(tmp_path):
                     "has_mask": True,
                 }
             )
+
+    with (split_dir / "valid.csv").open(
+        "w", newline="", encoding="utf-8"
+    ) as stream:
+        writer = csv.DictWriter(
+            stream,
+            fieldnames=["image_id", "image_path", "mask_path", "has_mask"],
+        )
+        writer.writeheader()
+        writer.writerow(
+            {
+                "image_id": "validation-only",
+                "image_path": "data/raw/ddr/images/valid/validation-only.png",
+                "mask_path": (
+                    "data/raw/ddr/masks/valid/microaneurysms/"
+                    "validation-only.png"
+                ),
+                "has_mask": True,
+            }
+        )
 
     coarse_model = CoarseUNet(base_channels=8)
     coarse_path = tmp_path / "coarse.pt"
@@ -181,6 +251,56 @@ def test_generate_targets_end_to_end_with_synthetic_data(tmp_path):
     )
 
     output = root / "outputs" / "selector" / "targets.npz"
+    original_infer = selector_targets._infer_one_image
+    inference_calls = []
+
+    def interrupt_after_one_image(*args, **kwargs):
+        image_id = args[1]["image_id"]
+        inference_calls.append(image_id)
+        if len(inference_calls) == 2:
+            raise RuntimeError("simulated interruption")
+        return original_infer(*args, **kwargs)
+
+    monkeypatch.setattr(
+        selector_targets,
+        "_infer_one_image",
+        interrupt_after_one_image,
+    )
+    with pytest.raises(RuntimeError, match="simulated interruption"):
+        generate_selector_target_dataset(
+            root=root,
+            fold_manifest_path=fold_manifest,
+            output_path=output,
+            device="cpu",
+            patch_batch_size=2,
+        )
+
+    parts_dir = output.with_name(output.name + ".parts")
+    assert len(list(parts_dir.glob("*.npz"))) == 1
+    with pytest.raises(ValueError, match="does not match"):
+        generate_selector_target_dataset(
+            root=root,
+            fold_manifest_path=fold_manifest,
+            output_path=output,
+            device="cpu",
+            patch_batch_size=3,
+        )
+
+    resumed_image_ids = []
+    progress_updates = []
+
+    def record_resumed_image(*args, **kwargs):
+        resumed_image_ids.append(args[1]["image_id"])
+        callback = kwargs["progress_callback"]
+
+        def capture_progress(stage, done, total):
+            progress_updates.append((stage, done, total))
+            callback(stage, done, total)
+
+        kwargs["progress_callback"] = capture_progress
+        return original_infer(*args, **kwargs)
+
+    monkeypatch.setattr(selector_targets, "_infer_one_image", record_resumed_image)
     metadata = generate_selector_target_dataset(
         root=root,
         fold_manifest_path=fold_manifest,
@@ -188,6 +308,13 @@ def test_generate_targets_end_to_end_with_synthetic_data(tmp_path):
         device="cpu",
         patch_batch_size=2,
     )
+    assert resumed_image_ids == ["heldout-b"]
+    assert {stage for stage, _, _ in progress_updates} == {
+        "features",
+        "patch inference",
+        "lesion labels",
+    }
+    assert progress_updates[-1] == ("lesion labels", 9, 9)
 
     with np.load(output, allow_pickle=False) as data:
         assert data["features"].shape == (18, 7)
@@ -203,3 +330,8 @@ def test_generate_targets_end_to_end_with_synthetic_data(tmp_path):
     assert metadata["target_generation"] == "out_of_fold"
     assert metadata["image_count"] == 2
     assert output.with_suffix(".npz.json").is_file()
+    assert not parts_dir.exists()
+    captured_output = capsys.readouterr()
+    progress_output = captured_output.out + captured_output.err
+    assert "Image shards: 1/2 complete" in progress_output
+    assert "Generating OOF selector targets" in progress_output

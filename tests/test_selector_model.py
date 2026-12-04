@@ -36,7 +36,13 @@ def test_feature_standardizer_uses_training_statistics():
                           atol=1e-6)
 
 
-def test_selector_checkpoint_round_trip(tmp_path):
+@pytest.mark.parametrize("device", [
+    "cpu",
+    pytest.param("cuda", marks=pytest.mark.skipif(
+        not torch.cuda.is_available(), reason="CUDA unavailable",
+    )),
+])
+def test_selector_checkpoint_round_trip(tmp_path, device):
     model = BenefitMLP(7, (8, 4), dropout=0.1)
     scaler = FeatureStandardizer().fit(torch.randn(20, 7))
     path = tmp_path / "selector.pt"
@@ -57,6 +63,9 @@ def test_selector_checkpoint_round_trip(tmp_path):
     assert torch.isfinite(
         loaded(loaded_scaler.transform(torch.randn(3, 7)))
     ).all()
+    selector = LearnedBenefitSelector(loaded, loaded_scaler)
+    probabilities = torch.full((1, 4, 4), 0.25, device=device)
+    assert selector(probabilities, [(0, 0)], 4, 1) == [(0, 0)]
 
 
 def test_learned_selector_returns_top_k():

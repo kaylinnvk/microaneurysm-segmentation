@@ -1,6 +1,7 @@
 """Pixel and lesion metrics for binary microaneurysm segmentation."""
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 
 import cv2
 import numpy as np
@@ -9,9 +10,7 @@ import torch
 
 def _components(mask: np.ndarray) -> tuple[np.ndarray, int]:
     """Return a compact component label map and the number of foreground labels."""
-    count, labels, _, _ = cv2.connectedComponentsWithStats(
-        mask.astype(np.uint8), connectivity=8
-    )
+    count, labels = cv2.connectedComponents(mask.astype(np.uint8), connectivity=8)
     return labels, count - 1
 
 
@@ -183,6 +182,27 @@ def segmentation_metrics_variable(
     return accumulator.compute()
 
 
+@dataclass(frozen=True)
+class SegmentationMetricTarget:
+    """Prepared ground truth shared by predictions for the same image."""
+
+    mask: np.ndarray
+    component_labels: np.ndarray
+    component_count: int
+    pixel_count: int
+
+    @classmethod
+    def from_tensor(cls, target: torch.Tensor) -> "SegmentationMetricTarget":
+        labels = torch.as_tensor(target).detach().cpu()
+        if labels.ndim == 3 and labels.shape[0] == 1:
+            labels = labels[0]
+        if labels.ndim != 2:
+            raise ValueError("Expected target [H,W] or [1,H,W]")
+        mask = labels.bool().numpy()
+        components, count = _components(mask)
+        return cls(mask, components, count, int(np.count_nonzero(mask)))
+
+
 class SegmentationMetricsAccumulator:
     """Incrementally pool pixel and image-wise lesion statistics."""
 
@@ -195,25 +215,26 @@ class SegmentationMetricsAccumulator:
         self.false_positives = self.empty_image_false_positives = 0
         self.empty_images = self.image_count = 0
 
-    def update(self, probability: torch.Tensor, target: torch.Tensor) -> dict[str, float | int]:
+    def update(
+        self, probability: torch.Tensor, target: torch.Tensor | SegmentationMetricTarget
+    ) -> dict[str, float | int]:
         """Accumulate one image and return its image-level metric record."""
-        probs = torch.as_tensor(probability).detach().cpu()
-        labels = torch.as_tensor(target).detach().cpu().bool()
+        if not isinstance(target, SegmentationMetricTarget):
+            target = SegmentationMetricTarget.from_tensor(target)
+        probs = torch.as_tensor(probability).detach()
         if probs.ndim == 3 and probs.shape[0] == 1:
             probs = probs[0]
-        if labels.ndim == 3 and labels.shape[0] == 1:
-            labels = labels[0]
-        if probs.ndim != 2 or probs.shape != labels.shape:
+        if probs.ndim != 2 or probs.shape != target.mask.shape:
             raise ValueError("Each probability and target must match as [H,W] or [1,H,W]")
 
-        pred = probs >= self.threshold
-        tp = int((pred & labels).sum())
-        fp = int((pred & ~labels).sum())
-        fn = int((~pred & labels).sum())
-        predicted_labels, predicted_count = _components(pred.numpy())
-        target_labels, target_count = _components(labels.numpy())
+        pred = (probs >= self.threshold).cpu().numpy()
+        tp = int(np.count_nonzero(pred[target.mask]))
+        fp = int(np.count_nonzero(pred)) - tp
+        fn = target.pixel_count - tp
+        predicted_labels, predicted_count = _components(pred)
+        target_count = target.component_count
         matched = _maximum_matches(
-            predicted_labels, predicted_count, target_labels, target_count
+            predicted_labels, predicted_count, target.component_labels, target_count
         )
         false_positives = predicted_count - matched
         is_empty = target_count == 0

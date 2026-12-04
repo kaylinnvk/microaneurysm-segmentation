@@ -81,7 +81,8 @@ def save_checkpoint(path: str | Path, model: PatchUNet,
                     optimizer: torch.optim.Optimizer | None, epoch: int,
                     config: dict, metrics: dict,
                     best_full_image_dice: float | None = None,
-                    generator: torch.Generator | None = None) -> None:
+                    generator: torch.Generator | None = None,
+                    scaler=None) -> None:
     """Save a resumable checkpoint (optimizer may be absent for inference)."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -90,6 +91,7 @@ def save_checkpoint(path: str | Path, model: PatchUNet,
                 "epoch": int(epoch), "model_config": model.config,
                 "config": config, "metrics": metrics,
                 "best_full_image_dice": best_full_image_dice,
+                "scaler_state_dict": scaler.state_dict() if scaler else None,
                 "rng_state": _rng_state(generator)}, target)
 
 
@@ -98,7 +100,8 @@ def load_checkpoint(path: str | Path, model: PatchUNet,
                     map_location: str | torch.device = "cpu",
                     generator: torch.Generator | None = None,
                     restore_rng: bool = True,
-                    expected_preprocessing: str | None = None) -> dict:
+                    expected_preprocessing: str | None = None,
+                    scaler=None) -> dict:
     checkpoint = torch.load(path, map_location=map_location, weights_only=False)
     preprocessing = checkpoint_preprocessing(checkpoint)
     if (
@@ -112,6 +115,8 @@ def load_checkpoint(path: str | Path, model: PatchUNet,
     model.load_state_dict(checkpoint["model_state_dict"])
     if optimizer is not None and checkpoint.get("optimizer_state_dict") is not None:
         optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+    if scaler is not None and checkpoint.get("scaler_state_dict") is not None:
+        scaler.load_state_dict(checkpoint["scaler_state_dict"])
     if restore_rng and checkpoint.get("rng_state") is not None:
         _restore_rng_state(checkpoint["rng_state"], generator)
     return checkpoint

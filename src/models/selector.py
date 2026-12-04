@@ -42,12 +42,16 @@ class BenefitMLP(nn.Module):
             "dropout": float(dropout),
         }
 
-    def forward(self, features: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        features: torch.Tensor,
+        check_finite: bool = True,
+    ) -> torch.Tensor:
         if features.ndim != 2 or features.shape[1] != self.config["input_size"]:
             raise ValueError(
                 f"Expected features [N,{self.config['input_size']}]"
             )
-        if not torch.isfinite(features).all().item():
+        if check_finite and not torch.isfinite(features).all().item():
             raise ValueError("Features must contain only finite values")
         return self.network(features).squeeze(-1)
 
