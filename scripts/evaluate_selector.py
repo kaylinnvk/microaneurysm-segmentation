@@ -16,6 +16,7 @@ from src.evaluation.metrics import (
     SegmentationMetricsAccumulator,
     SegmentationMetricTarget,
 )
+from src.evaluation.valid_region_metrics import estimate_retinal_fov
 from src.models.selector import load_selector_checkpoint
 from src.pipeline import run_pipeline
 from src.selection.strategies import (
@@ -48,6 +49,7 @@ def evaluate(
     device,
     checkpoint_path=None,
     run_identity=None,
+    restrict_fov=False,
 ):
     strategies = {
         "random": select_random,
@@ -90,8 +92,17 @@ def evaluate(
             original_sample = original_dataset[index]
             metric_start = perf_counter()
             target = SegmentationMetricTarget.from_tensor(original_sample["mask"])
-            metric_seconds = perf_counter() - metric_start
             image_id = original_sample["image_id"]
+            fov = None
+            if restrict_fov:
+                fov = estimate_retinal_fov(original_sample["image"])
+                if not fov.any().item():
+                    raise ValueError(f"{image_id}: retinal field-of-view mask is empty")
+                excluded = int((torch.from_numpy(target.mask) & ~fov).sum())
+                if excluded:
+                    raise ValueError(f"{image_id}: FOV mask excludes {excluded} annotated pixels")
+                fov = fov.to(device)
+            metric_seconds = perf_counter() - metric_start
             digest = hashlib.sha256(f"{seed}:{image_id}".encode()).digest()
             image_seed = int.from_bytes(digest[:8], "big")
             for case in cases:
@@ -122,7 +133,10 @@ def evaluate(
                     raise ValueError(f"{name} did not fill the budget for {image_id}")
                 patches[case] += selected_count
                 metric_start = perf_counter()
-                metrics[case].update(result["final_probs"], target)
+                prediction = result["final_probs"]
+                if fov is not None:
+                    prediction = (prediction >= threshold) & fov
+                metrics[case].update(prediction, target)
                 metric_seconds += perf_counter() - metric_start
                 del result
             if checkpoint_path is not None:
@@ -176,6 +190,10 @@ def main() -> None:
     parser.add_argument("--threshold", type=float, default=0.5)
     parser.add_argument("--patch-batch-size", type=int, default=8)
     parser.add_argument("--device", default="cuda")
+    parser.add_argument(
+        "--restrict-fov", action="store_true",
+        help="Score predictions only inside the estimated retinal field of view",
+    )
     args = parser.parse_args()
     if min(args.budgets) <= 0 or len(set(args.budgets)) != len(args.budgets):
         parser.error("--budgets must be positive and unique")
@@ -219,6 +237,8 @@ def main() -> None:
         "stride": stride,
         "patch_batch_size": args.patch_batch_size,
     }
+    if args.restrict_fov:
+        settings["evaluation_region"] = "retinal_fov_rgb_max_gt_13"
     args.output.parent.mkdir(parents=True, exist_ok=True)
     identity = {
         **settings,
@@ -252,6 +272,7 @@ def main() -> None:
         device=device,
         checkpoint_path=args.output.with_name(args.output.name + ".progress.json"),
         run_identity=identity,
+        restrict_fov=args.restrict_fov,
     )
     temporary_output = args.output.with_name(args.output.name + ".tmp")
     with temporary_output.open("w", newline="", encoding="utf-8") as stream:
