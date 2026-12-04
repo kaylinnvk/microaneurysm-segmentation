@@ -24,13 +24,15 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from src.diagnostics.cached_analysis import _as_2d, PredictionCache, fuse_probabilities, weighted_reconstruct
+from src.diagnostics.cached_analysis import _as_2d, PredictionCache, checkpoint_sha256, fuse_probabilities, weighted_reconstruct
 from src.evaluation.metrics import SegmentationMetricsAccumulator
-from src.selection.strategies import select_probability, select_random, select_uncertainty
+from src.models.selector import load_selector_checkpoint
+from src.selection.benefits import calculate_patch_benefits_for_patches
+from src.selection.strategies import LearnedBenefitSelector, select_probability, select_random, select_uncertainty
 
 # Bump when result semantics/provenance validation change; old partial outputs
 # must not be resumed with a different cache-shape handling implementation.
-VERSION = 2
+VERSION = 3
 SELECTORS = {"probability": select_probability, "uncertainty": select_uncertainty}
 
 
@@ -62,9 +64,18 @@ def configuration(args: argparse.Namespace, metadata: dict, ids: list[str]) -> d
         "random": "random.Random(sha256(seed + NUL + image_id)[:8]).shuffle; prefix",
         "probability": "descending maximum coarse probability in patch; stable input-order ties",
         "uncertainty": "descending mean binary entropy of coarse probabilities; stable input-order ties",
+        "learned": "production LearnedBenefitSelector; coarse features only; stable input-order ties",
+        "original-benefit-oracle": "NON-DEPLOYABLE standalone lesion-benefit target; GT and individual patch predictions",
     }, "patch_size": args.patch_size, "threshold": args.threshold, "overlap_weight": args.overlap_weight,
             "fusion_alphas": args.fusion_alphas, "budgets": args.budgets, "selectors": args.selectors,
-            "random_seeds": args.random_seeds, "image_ids": ids}
+            "random_seeds": args.random_seeds, "image_ids": ids,
+            "selector_checkpoint": None if args.learned is None else {
+                "path": str(args.selector_checkpoint.resolve()), "sha256": checkpoint_sha256(args.selector_checkpoint),
+                "feature_names": list(args.learned.feature_names), "model_config": {
+                    **args.learned.model.config,
+                    "hidden_sizes": list(args.learned.model.config["hidden_sizes"]),
+                },
+            }, "benefit_oracle": {"lambda_fp": args.benefit_lambda_fp, "threshold": args.benefit_threshold}}
 
 
 def logger_for(output: Path) -> logging.Logger:
@@ -119,6 +130,7 @@ def coverage_metrics(target: torch.Tensor, coarse: torch.Tensor, coordinates: li
     lesion_hits = sum(hit(label, covered) for label in range(1, lesion_count + 1))
     missed = [label for label in range(1, lesion_count + 1) if not hit(label, coarse_pred)]
     missed_hits = sum(hit(label, covered) for label in missed)
+    unique = int(covered.sum()); selected_area = len(coordinates) * patch_size * patch_size
     return {
         "positive_pixel_coverage": float(((covered != 0) & (truth != 0)).sum() / truth.sum()) if truth.any() else 1.0,
         "lesion_coverage": lesion_hits / lesion_count if lesion_count else 1.0,
@@ -127,7 +139,8 @@ def coverage_metrics(target: torch.Tensor, coarse: torch.Tensor, coordinates: li
         "covered_positive_pixels": int(((covered != 0) & (truth != 0)).sum()), "positive_pixels": int(truth.sum()),
         "covered_lesions": lesion_hits, "lesions": lesion_count,
         "covered_missed_lesions": missed_hits, "missed_lesions": len(missed),
-        "covered_pixels": int(covered.sum()), "pixels": int(covered.size),
+        "covered_pixels": unique, "pixels": int(covered.size), "selected_patch_area": selected_area,
+        "overlap_pixels": selected_area - unique,
     }
 
 
@@ -145,6 +158,17 @@ def rankings(record: dict, args: argparse.Namespace, image_id: str) -> dict[tupl
         if name == "random":
             for seed in args.random_seeds:
                 result[(name, seed)] = select_random(coarse, candidates, args.patch_size, maximum, image_seed(seed, image_id))
+        elif name == "learned":
+            if args.learned is None:
+                raise ValueError("--selector-checkpoint is required for learned selection")
+            result[(name, None)] = args.learned(coarse, candidates, args.patch_size, maximum)
+        elif name == "original-benefit-oracle":
+            # This is deliberately GT-informed and exists only to test whether the
+            # original target itself is useful after merge/fusion.
+            values = calculate_patch_benefits_for_patches(coarse, record["individual_patch_probs"], record["target"], candidates,
+                args.patch_size, lambda_fp=args.benefit_lambda_fp, threshold=args.benefit_threshold)
+            ranked = sorted(enumerate(values), key=lambda item: (-item[1].benefit, item[0]))
+            result[(name, None)] = [candidates[index] for index, _ in ranked]
         else:
             result[(name, None)] = SELECTORS[name](coarse, candidates, args.patch_size, maximum)
     return result
@@ -205,6 +229,8 @@ def aggregate(output: Path, config: dict, elapsed: float) -> list[dict]:
             "positive_pixel_coverage": total("covered_positive_pixels") / total("positive_pixels") if total("positive_pixels") else 1.0,
             "lesion_coverage": total("covered_lesions") / total("lesions") if total("lesions") else 1.0,
             "missed_lesion_coverage": total("covered_missed_lesions") / total("missed_lesions") if total("missed_lesions") else 1.0,
+            "mean_overlap_pixels": total("overlap_pixels") / len(group["rows"]),
+            "overlap_fraction": total("overlap_pixels") / total("selected_patch_area") if total("selected_patch_area") else 0.0,
         }
         selector, seed, name, alpha, weight, threshold, budget = key
         rows.append({"selector": selector, "configuration": name, "fusion_alpha": alpha, "overlap_weight": weight,
@@ -221,12 +247,20 @@ def main() -> None:
     parser.add_argument("--patch-size", type=int, required=True); parser.add_argument("--budgets", type=int, nargs="+", default=[0, 5, 10, 25])
     parser.add_argument("--fusion-alphas", type=float, nargs="+", default=[.5, 1.0]); parser.add_argument("--threshold", type=float, default=.5)
     parser.add_argument("--overlap-weight", choices=("uniform", "hann"), default="uniform")
-    parser.add_argument("--selectors", choices=("random", "probability", "uncertainty"), nargs="+", default=["random", "probability", "uncertainty"])
+    parser.add_argument("--selectors", choices=("random", "probability", "uncertainty", "learned", "original-benefit-oracle"), nargs="+", default=["random", "probability", "uncertainty"])
+    parser.add_argument("--selector-checkpoint", type=Path, help="Production MLP checkpoint; required with learned selector")
+    parser.add_argument("--benefit-lambda-fp", type=float, default=1.0, help="Only for non-deployable original-benefit-oracle")
+    parser.add_argument("--benefit-threshold", type=float, default=.5, help="Only for non-deployable original-benefit-oracle")
     parser.add_argument("--random-seeds", type=int, nargs="+", default=[42, 123, 456, 789, 2026])
     parser.add_argument("--max-images", type=int); parser.add_argument("--threads", type=int); parser.add_argument("--progress-every", type=int, default=5)
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
-    if args.patch_size <= 0 or args.progress_every <= 0 or any(x < 0 for x in args.budgets) or any(not 0 <= x <= 1 for x in args.fusion_alphas + [args.threshold]): parser.error("invalid sizes, budgets, or probabilities")
+    if args.patch_size <= 0 or args.progress_every <= 0 or any(x < 0 for x in args.budgets) or any(not 0 <= x <= 1 for x in args.fusion_alphas + [args.threshold, args.benefit_threshold]) or args.benefit_lambda_fp < 0: parser.error("invalid sizes, budgets, or probabilities")
+    if "learned" in args.selectors and args.selector_checkpoint is None: parser.error("--selector-checkpoint is required with --selectors learned")
+    args.learned = None
+    if args.selector_checkpoint is not None:
+        model, scaler, checkpoint_metadata = load_selector_checkpoint(args.selector_checkpoint)
+        args.learned = LearnedBenefitSelector(model, scaler, checkpoint_metadata["feature_names"])
     if args.threads:
         if args.threads < 1: parser.error("--threads must be positive")
         torch.set_num_threads(args.threads)
