@@ -96,6 +96,70 @@ pooled Dice across configurations.
 
 Adjust the paths, CUDA device, and batch size for the cluster. No scheduler is assumed. Copy the cache with a checksum-preserving tool such as `rsync -a --checksum /path/ddr_valid_cache/ local/path/`; then run the analysis command locally because analysis never loads models.
 
+## Deployable selector comparison
+
+`scripts/compare_cached_selectors.py` evaluates the existing production
+selectors without loading either model. Random selection uses the same
+per-image SHA-256-derived seed as `run_pipeline.py`, then takes nested prefixes
+of a shuffled candidate list. Probability selection ranks descending patch
+maximum of the coarse probability map. Uncertainty selection ranks descending
+mean binary entropy of the coarse probabilities. Python's stable sort keeps
+candidate-grid order for equal scores. Patch U-Net cache entries are indexed
+only after ranking.
+
+The script streams one record at a time and writes each image's all-selector,
+all-budget result atomically under `intermediate/images/`. Its `resume_state.json`
+binds cache provenance, selector definitions, image subset, budgets, seeds,
+threshold, fusion alphas, and overlap weighting; `--resume` rejects a mismatch.
+`heuristic_selector_comparison.csv` has pooled metrics, while per-image JSON
+contains accumulator counts and selected indices for paired analyses.
+The cache currently has no FOV mask, so `retinal_area_coverage` is explicitly
+the selected-patch union divided by the full cached image area (not an inferred
+retinal-FOV measurement).
+
+```bash
+cd /124040033/microaneurysm-segmentation
+python scripts/compare_cached_selectors.py \
+  --cache-dir predictions/ddr_valid_full_20261203 \
+  --output-dir outputs/ddr_valid_heuristic_smoke_20261204 \
+  --patch-size 256 --max-images 2 --threads 4 --progress-every 1
+
+python scripts/compare_cached_selectors.py \
+  --cache-dir predictions/ddr_valid_full_20261203 \
+  --output-dir outputs/ddr_valid_heuristic_comparison_20261204 \
+  --patch-size 256 --budgets 0 5 10 25 --fusion-alphas 0.5 1.0 \
+  --random-seeds 42 123 456 789 2026 --threads 4 --progress-every 5
+
+# Optional, not part of the standard run.
+python scripts/compare_cached_selectors.py \
+  --cache-dir predictions/ddr_valid_full_20261203 \
+  --output-dir outputs/ddr_valid_heuristic_extended_20261204 \
+  --patch-size 256 --budgets 0 5 10 25 50 100 --fusion-alphas 0.5 1.0 \
+  --random-seeds 42 123 456 789 2026 --threads 4 --progress-every 5
+
+# Restart an interrupted standard run with precisely the same options.
+python scripts/compare_cached_selectors.py \
+  --cache-dir predictions/ddr_valid_full_20261203 \
+  --output-dir outputs/ddr_valid_heuristic_comparison_20261204 \
+  --patch-size 256 --budgets 0 5 10 25 --fusion-alphas 0.5 1.0 \
+  --random-seeds 42 123 456 789 2026 --threads 4 --progress-every 5 --resume
+```
+
+For read-only consolidated plots (oracle curves are dashed), pass the existing
+output CSVs:
+
+```bash
+python scripts/plot_selector_comparison.py \
+  --heuristics outputs/ddr_valid_heuristic_comparison_20261204/heuristic_selector_comparison.csv \
+  --coverage-oracle outputs/ddr_valid_oracle_comparison_full/oracle_budget.csv outputs/ddr_valid_oracle_alpha1_recovered_20261204/oracle_budget.csv \
+  --dice-gain-oracle outputs/ddr_valid_oracle_comparison_full/dice_gain_oracle_budget.csv outputs/ddr_valid_oracle_alpha1_recovered_20261204/dice_gain_oracle_budget.csv \
+  --output-dir outputs/ddr_valid_selector_plots_20261204
+```
+
+Background execution: `nohup python scripts/compare_cached_selectors.py ... >
+outputs/ddr_valid_heuristic_comparison_20261204/nohup.log 2>&1 &`; monitor with
+`tail -f outputs/ddr_valid_heuristic_comparison_20261204/analysis.log`.
+
 The inference command measures free space before work and stops if its conservative uncompressed estimate does not fit. Estimate: four FP32 full-resolution arrays per image (coarse, reconstructed patch, target, coverage) require `16 * H * W` bytes, plus `4 * number_of_patches * patch_size²` bytes for individual patch outputs. For 149 images at 2048×2048 and a 256/128 grid this is about 18 GiB before serialization overhead; provision at least 30 GiB. GPU memory is model-, resolution-, and batch-size-dependent; begin with batch size 1 and raise it after observing the recorded peak allocation. These are planning estimates, not results.
 
 No local CPU smoke run was performed: only test-generated temporary checkpoints were present, not the frozen real checkpoints/data. Remaining real-inference work: generate all 149 cache records on the GPU cluster, run cache analysis (including alternate fusion/weight/budget experiments), inspect plots, and report only those real validation metrics. Synthetic unit-test outcomes must not be reported as DDR results.
