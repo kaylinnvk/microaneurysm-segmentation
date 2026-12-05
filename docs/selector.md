@@ -342,3 +342,16 @@ after all images are complete.
 After reviewing the DDR test run, use the same command with `--dataset idrid`
 and `--output "$PLAN/idrid_test_selector_comparison.csv"`. Keep the same
 checkpoints, budgets, and threshold for external evaluation.
+
+## Expanded coarse-only schemas
+
+`src/selection/expanded_features.py` defines the ordered `v4a` (10), `v4b`
+(22), and `v4c` (24) schemas.  `scripts/regenerate_oof_features.py` preserves
+the frozen seven OOF columns and labels, appending only the 17 V4 additions.
+`scripts/train_selector_variants.py` records the ordered schema in each
+checkpoint; production and cached selection reject mismatched schemas.
+
+For OOF-vs-frozen-cache shift diagnostics, run
+`scripts/diagnose_selector_distribution_shift.py`. It writes resumable,
+per-image candidate shards, calculates standalone benefits once per cached
+candidate, and reuses V4c extraction for the ordered V4a/V4b prefixes.

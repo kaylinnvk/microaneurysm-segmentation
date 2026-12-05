@@ -156,8 +156,14 @@ def load_selector_checkpoint(
     scaler = FeatureStandardizer()
     scaler.load_state_dict(checkpoint["scaler"])
 
+    names = tuple(checkpoint["feature_names"])
+    if len(names) != model.config["input_size"] or scaler.mean is None or scaler.mean.numel() != len(names):
+        raise ValueError("Selector checkpoint feature schema does not match model or scaler")
+    if len(set(names)) != len(names):
+        raise ValueError("Selector checkpoint contains duplicate feature names")
+
     metadata = {
-        "feature_names": tuple(checkpoint["feature_names"]),
+        "feature_names": names,
         "config": checkpoint["config"],
         "history": checkpoint["history"],
     }

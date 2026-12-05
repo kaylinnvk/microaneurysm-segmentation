@@ -12,6 +12,7 @@ from src.selection.features import (
     extract_patch_features,
     feature_matrix,
 )
+from src.selection.expanded_features import SCHEMAS, extract_expanded_patch_features
 
 Coordinate = tuple[int, int]
 
@@ -141,8 +142,14 @@ class LearnedBenefitSelector:
         self.threshold = threshold
         self.percentile = percentile
 
-        if tuple(FEATURE_NAMES) != self.feature_names:
-            raise ValueError("Feature names must match FEATURE_NAMES")
+        schema = next((name for name, names in SCHEMAS.items() if tuple(names) == self.feature_names), None)
+        if schema is None:
+            raise ValueError("Unsupported or mismatched selector feature schema")
+        if model.config["input_size"] != len(self.feature_names):
+            raise ValueError("Selector model input dimension does not match feature schema")
+        if scaler.mean is None or scaler.mean.numel() != len(self.feature_names):
+            raise ValueError("Selector scaler dimension does not match feature schema")
+        self.feature_schema = schema
         if not 0 <= threshold <= 1:
             raise ValueError("threshold must be between 0 and 1")
         if not 0 <= percentile <= 100:
@@ -161,14 +168,20 @@ class LearnedBenefitSelector:
         if budget == 0:
             return []
 
-        records = extract_patch_features(
-            probabilities=probabilities,
-            coordinates=coordinates,
-            patch_size=patch_size,
-            threshold=self.threshold,
-            percentile=self.percentile,
-        )
-        features = feature_matrix(records)
+        if self.feature_schema == "original":
+            records = extract_patch_features(
+                probabilities=probabilities, coordinates=coordinates,
+                patch_size=patch_size, threshold=self.threshold,
+                percentile=self.percentile,
+            )
+            features = feature_matrix(records)
+        else:
+            # Expanded schemas have fixed, checkpoint-recorded thresholds.
+            if self.threshold != .5 or self.percentile != 90.0:
+                raise ValueError("Expanded selector schemas require threshold=0.5 and percentile=90")
+            features = extract_expanded_patch_features(
+                probabilities, coordinates, patch_size, self.feature_schema
+            )
         # Checkpoints commonly keep the scaler and MLP on CPU, even when
         # the segmentation models and feature extraction run on CUDA.
         if self.scaler.mean is not None:
