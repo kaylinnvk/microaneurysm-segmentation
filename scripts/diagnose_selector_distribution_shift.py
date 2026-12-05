@@ -3,7 +3,7 @@ from __future__ import annotations
 import argparse,csv,hashlib,json,os,time
 from pathlib import Path
 import numpy as np,torch
-from src.diagnostics.cached_analysis import PredictionCache,_as_2d
+from src.diagnostics.cached_analysis import PredictionCache,_as_2d,CACHE_VERSION
 from src.models.selector import load_selector_checkpoint
 from src.selection.benefits import calculate_patch_benefits_for_patches
 from src.selection.expanded_features import SCHEMAS,extract_expanded_patch_features
@@ -51,6 +51,18 @@ def csvout(p,rows):
  keys=list(dict.fromkeys(k for r in rows for k in r));t=p.with_suffix('.tmp')
  with t.open('w',newline='') as f:w=csv.DictWriter(f,fieldnames=keys);w.writeheader();w.writerows(rows)
  os.replace(t,p)
+def load_record(cache,image_id):
+ path=cache._path(image_id);record=cache.load(image_id)
+ if record is not None:return record
+ if not path.is_file():reason='record file does not exist'
+ else:
+  try: raw=torch.load(path,map_location='cpu',weights_only=False)
+  except Exception as exc: reason=f'torch.load failed: {type(exc).__name__}: {exc}'
+  else:
+   if raw.get('metadata')!=cache.metadata:reason='record metadata differs from run.json metadata'
+   elif raw.get('image_id')!=image_id:reason=f"record image_id={raw.get('image_id')!r} differs from filename stem"
+   else:reason='record failed PredictionCache validation (required keys, geometry, dtype, coordinates, or finiteness)'
+ raise ValueError(f'Cannot load cache record image_id={image_id!r}; expected_path={path}; reason={reason}')
 def main():
  p=argparse.ArgumentParser();p.add_argument('--oof-npz',type=Path,required=True);p.add_argument('--cache-dir',type=Path,required=True);p.add_argument('--checkpoints',nargs='+',required=True);p.add_argument('--output-dir',type=Path,required=True);p.add_argument('--patch-size',type=int,default=256);p.add_argument('--threads',type=int,default=4);p.add_argument('--max-images',type=int);p.add_argument('--resume',action='store_true');p.add_argument('--progress-every',type=int,default=5);a=p.parse_args();torch.set_num_threads(a.threads)
  models={}
@@ -66,7 +78,13 @@ def main():
   if available[:len(SCHEMAS[s])]!=SCHEMAS[s]:raise ValueError(f'OOF missing ordered {s}')
   of[s]=o['features'][valid,:len(SCHEMAS[s])].astype('float32')
  ob=o['benefits'][valid].astype('float32');oi=o['image_ids'][valid];oscores={n:score(m,of[m['schema']]) for n,m in models.items()}
- out=a.output_dir;cache=PredictionCache(a.cache_dir);ids=cache.image_ids();ids=ids[:a.max_images] if a.max_images else ids;cfg={'version':3,'oof':sha(a.oof_npz),'manifest':sha(cache.manifest_path),'models':{n:m['hash'] for n,m in models.items()},'schemas':{n:m['schema'] for n,m in models.items()},'ids':ids,'patch_size':a.patch_size};state=out/'state.json';shards=out/'candidate_shards'
+ out=a.output_dir;cache=PredictionCache(a.cache_dir)
+ if not cache.manifest_path.is_file():raise FileNotFoundError(f'cache manifest not found: {cache.manifest_path}')
+ manifest=json.loads(cache.manifest_path.read_text())
+ if manifest.get('cache_version')!=CACHE_VERSION or not isinstance(manifest.get('metadata'),dict):raise ValueError(f'invalid cache manifest: {cache.manifest_path}')
+ cache.metadata=manifest['metadata']
+ if cache.metadata.get('patch_size')!=a.patch_size:raise ValueError(f"patch size {a.patch_size} differs from cache provenance {cache.metadata.get('patch_size')}")
+ ids=cache.image_ids();ids=ids[:a.max_images] if a.max_images else ids;cfg={'version':4,'oof':sha(a.oof_npz),'manifest':sha(cache.manifest_path),'models':{n:m['hash'] for n,m in models.items()},'schemas':{n:m['schema'] for n,m in models.items()},'ids':ids,'patch_size':a.patch_size};state=out/'state.json';shards=out/'candidate_shards'
  if state.exists():
   if not a.resume or json.loads(state.read_text())['config']!=cfg:raise ValueError('resume configuration mismatch; use matching --resume')
  else:
@@ -75,7 +93,7 @@ def main():
  done=set(json.loads(state.read_text())['done']);start=time.time()
  for i,image in enumerate(ids,1):
   if image not in done:
-   r=cache.load(image);c=[tuple(x) for x in r['candidate_coordinates']];prob=_as_2d(r['coarse_probs']).unsqueeze(0);cf={}
+   r=load_record(cache,image);c=[tuple(x) for x in r['candidate_coordinates']];prob=_as_2d(r['coarse_probs']).unsqueeze(0);cf={}
    # V4 schemas are ordered prefixes: compute V4c once, then slice after the
    # schema tests guarantee the shared feature definitions/order.
    expanded=[s for s in schemas if s!='original']
