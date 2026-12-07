@@ -111,6 +111,7 @@ def main() -> None:
     parser.add_argument("--expected-coarse-epoch", type=int)
     parser.add_argument("--expected-patch-epoch", type=int)
     parser.add_argument("--min-free-gib", type=float, default=0.0)
+    parser.add_argument("--estimate-only", action="store_true", help="Validate setup and report required cache storage without inference")
     args = parser.parse_args()
     if (args.patch_batch_size < 1 or args.max_images is not None and args.max_images < 1
             or args.min_free_gib < 0):
@@ -131,13 +132,17 @@ def main() -> None:
     pairs = paired_indices(coarse_ds, original_ds)[:args.max_images]
     manifest = root / "data" / "splits" / args.dataset / f"{args.split}.csv"
     metadata = cache_metadata(args, coarse_path, patch_path, coarse_ckpt, patch_ckpt, patch_settings, patch_size, stride, manifest)
-    cache = PredictionCache(args.output_dir, metadata); cache.initialize()
+    cache = PredictionCache(args.output_dir, metadata)
     estimated_bytes = estimate_cache_bytes(original_ds, pairs, patch_size, stride)
     free_bytes = available_bytes(Path(args.output_dir))
     required_bytes = max(estimated_bytes, int(args.min_free_gib * 2**30))
     print(f"Estimated cache payload: {estimated_bytes / 2**30:.2f} GiB; available: {free_bytes / 2**30:.2f} GiB.")
     if free_bytes < required_bytes:
         raise OSError("insufficient free disk space for cache estimate; choose another output directory or free space")
+    if args.estimate_only:
+        print(f"Cache plan validated: images={len(pairs)}, patch_size={patch_size}, stride={stride}, device={device}.")
+        return
+    cache.initialize()
     for index, (coarse_index, original_index) in enumerate(pairs, 1):
         coarse_sample, original_sample = coarse_ds[coarse_index], original_ds[original_index]
         image_id = original_sample["image_id"]

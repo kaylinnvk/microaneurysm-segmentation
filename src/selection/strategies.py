@@ -196,3 +196,43 @@ class LearnedBenefitSelector:
             key=lambda i: (-float(scores[i].item()), i),
         )
         return [coordinates[i] for i in ranked[: min(budget, len(coordinates))]]
+
+
+class RankNormalizedHybridSelector(LearnedBenefitSelector):
+    """Fixed-weight learned-benefit/uncertainty selector for frozen evaluation.
+
+    Endpoint weights deliberately call the production endpoint rankers, rather
+    than percentile-normalizing them, so w=0 and w=1 are exact reproductions.
+    """
+    def __init__(self, *args, mlp_weight: float = .75, **kwargs):
+        super().__init__(*args, **kwargs)
+        if not 0 <= mlp_weight <= 1: raise ValueError("mlp_weight must be in [0,1]")
+        self.mlp_weight = mlp_weight
+
+    @staticmethod
+    def _percentile(values: torch.Tensor) -> torch.Tensor:
+        n=len(values)
+        if n<=1:return torch.ones_like(values)
+        order=torch.argsort(values,stable=True);ranks=torch.empty(n,dtype=values.dtype,device=values.device);start=0
+        while start<n:
+            end=start+1
+            while end<n and values[order[end]]==values[order[start]]:end+=1
+            ranks[order[start:end]]=(start+end-1)/2;start=end
+        return ranks/(n-1)
+
+    @torch.no_grad()
+    def __call__(self, probabilities, coordinates, patch_size, budget):
+        _validate(probabilities,coordinates,patch_size,budget)
+        if budget==0:return []
+        if self.mlp_weight==0:return select_uncertainty(probabilities,coordinates,patch_size,budget)
+        if self.mlp_weight==1:return super().__call__(probabilities,coordinates,patch_size,budget)
+        if self.feature_schema=='original':
+            features=feature_matrix(extract_patch_features(probabilities,coordinates,patch_size,self.threshold,self.percentile))
+        else:features=extract_expanded_patch_features(probabilities,coordinates,patch_size,self.feature_schema)
+        if self.scaler.mean is not None:features=features.to(self.scaler.mean.device)
+        scores=self.model(self.scaler.transform(features).to(next(self.model.parameters()).device)).detach().cpu()
+        entropy=binary_entropy(probabilities)
+        uncertainty=torch.stack([extract_patch(entropy,c,patch_size).mean() for c in coordinates]).cpu()
+        combined=self.mlp_weight*self._percentile(scores)+(1-self.mlp_weight)*self._percentile(uncertainty)
+        ranked=sorted(range(len(coordinates)),key=lambda i:(-float(combined[i]),i))
+        return [coordinates[i] for i in ranked[:min(budget,len(coordinates))]]

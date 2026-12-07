@@ -28,7 +28,7 @@ from src.diagnostics.cached_analysis import _as_2d, PredictionCache, checkpoint_
 from src.evaluation.metrics import SegmentationMetricsAccumulator
 from src.models.selector import load_selector_checkpoint
 from src.selection.benefits import calculate_patch_benefits_for_patches
-from src.selection.strategies import LearnedBenefitSelector, select_probability, select_random, select_uncertainty
+from src.selection.strategies import LearnedBenefitSelector, RankNormalizedHybridSelector, select_probability, select_random, select_uncertainty
 
 # Bump when result semantics/provenance validation change; old partial outputs
 # must not be resumed with a different cache-shape handling implementation.
@@ -65,9 +65,10 @@ def configuration(args: argparse.Namespace, metadata: dict, ids: list[str]) -> d
         "probability": "descending maximum coarse probability in patch; stable input-order ties",
         "uncertainty": "descending mean binary entropy of coarse probabilities; stable input-order ties",
         "learned": "production LearnedBenefitSelector; coarse features only; stable input-order ties",
+        "hybrid": "rank-normalized learned benefit and mean binary entropy; production endpoints and stable ties",
         "original-benefit-oracle": "NON-DEPLOYABLE standalone lesion-benefit target; GT and individual patch predictions",
     }, "patch_size": args.patch_size, "threshold": args.threshold, "overlap_weight": args.overlap_weight,
-            "fusion_alphas": args.fusion_alphas, "budgets": args.budgets, "selectors": args.selectors,
+            "fusion_alphas": args.fusion_alphas, "budgets": args.budgets, "selectors": args.selectors, "hybrid_mlp_weight": args.hybrid_mlp_weight,
             "random_seeds": args.random_seeds, "image_ids": ids,
             "selector_checkpoint": None if args.learned is None else {
                 "path": str(args.selector_checkpoint.resolve()), "sha256": checkpoint_sha256(args.selector_checkpoint),
@@ -162,6 +163,9 @@ def rankings(record: dict, args: argparse.Namespace, image_id: str) -> dict[tupl
             if args.learned is None:
                 raise ValueError("--selector-checkpoint is required for learned selection")
             result[(name, None)] = args.learned(coarse, candidates, args.patch_size, maximum)
+        elif name == "hybrid":
+            if args.hybrid is None: raise ValueError("--selector-checkpoint is required for hybrid selection")
+            result[(name, None)] = args.hybrid(coarse, candidates, args.patch_size, maximum)
         elif name == "original-benefit-oracle":
             # This is deliberately GT-informed and exists only to test whether the
             # original target itself is useful after merge/fusion.
@@ -247,8 +251,9 @@ def main() -> None:
     parser.add_argument("--patch-size", type=int, required=True); parser.add_argument("--budgets", type=int, nargs="+", default=[0, 5, 10, 25])
     parser.add_argument("--fusion-alphas", type=float, nargs="+", default=[.5, 1.0]); parser.add_argument("--threshold", type=float, default=.5)
     parser.add_argument("--overlap-weight", choices=("uniform", "hann"), default="uniform")
-    parser.add_argument("--selectors", choices=("random", "probability", "uncertainty", "learned", "original-benefit-oracle"), nargs="+", default=["random", "probability", "uncertainty"])
+    parser.add_argument("--selectors", choices=("random", "probability", "uncertainty", "learned", "hybrid", "original-benefit-oracle"), nargs="+", default=["random", "probability", "uncertainty"])
     parser.add_argument("--selector-checkpoint", type=Path, help="Production MLP checkpoint; required with learned selector")
+    parser.add_argument("--hybrid-mlp-weight", type=float, default=.75)
     parser.add_argument("--benefit-lambda-fp", type=float, default=1.0, help="Only for non-deployable original-benefit-oracle")
     parser.add_argument("--benefit-threshold", type=float, default=.5, help="Only for non-deployable original-benefit-oracle")
     parser.add_argument("--random-seeds", type=int, nargs="+", default=[42, 123, 456, 789, 2026])
@@ -256,11 +261,13 @@ def main() -> None:
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
     if args.patch_size <= 0 or args.progress_every <= 0 or any(x < 0 for x in args.budgets) or any(not 0 <= x <= 1 for x in args.fusion_alphas + [args.threshold, args.benefit_threshold]) or args.benefit_lambda_fp < 0: parser.error("invalid sizes, budgets, or probabilities")
-    if "learned" in args.selectors and args.selector_checkpoint is None: parser.error("--selector-checkpoint is required with --selectors learned")
-    args.learned = None
+    if ("learned" in args.selectors or "hybrid" in args.selectors) and args.selector_checkpoint is None: parser.error("--selector-checkpoint is required with learned or hybrid selection")
+    if not 0 <= args.hybrid_mlp_weight <= 1: parser.error("--hybrid-mlp-weight must be in [0,1]")
+    args.learned = args.hybrid = None
     if args.selector_checkpoint is not None:
         model, scaler, checkpoint_metadata = load_selector_checkpoint(args.selector_checkpoint)
         args.learned = LearnedBenefitSelector(model, scaler, checkpoint_metadata["feature_names"])
+        args.hybrid = RankNormalizedHybridSelector(model, scaler, checkpoint_metadata["feature_names"], mlp_weight=args.hybrid_mlp_weight)
     if args.threads:
         if args.threads < 1: parser.error("--threads must be positive")
         torch.set_num_threads(args.threads)

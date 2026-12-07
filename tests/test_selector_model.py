@@ -7,8 +7,9 @@ from src.models.selector import (
     load_selector_checkpoint,
     save_selector_checkpoint,
 )
+from src.selection.strategies import RankNormalizedHybridSelector
 from src.selection.features import FEATURE_NAMES
-from src.selection.strategies import LearnedBenefitSelector
+from src.selection.strategies import LearnedBenefitSelector, select_uncertainty
 
 
 def test_benefit_mlp_shapes_and_constant_input():
@@ -94,6 +95,14 @@ def test_zero_budget_learned_selector():
 
     assert selector(torch.zeros((1, 8, 8)),
                     [(0, 0)], 4, 0) == []
+
+
+def test_rank_hybrid_endpoints_are_exact_production_selectors():
+    model = BenefitMLP(7, (4,)); scaler = FeatureStandardizer().fit(torch.randn(20, 7))
+    probabilities = torch.rand((1, 8, 8)); coordinates = [(0, 0), (4, 0), (0, 4), (4, 4)]
+    learned = LearnedBenefitSelector(model, scaler)
+    assert RankNormalizedHybridSelector(model, scaler, mlp_weight=0)(probabilities, coordinates, 4, 4) == select_uncertainty(probabilities, coordinates, 4, 4)
+    assert RankNormalizedHybridSelector(model, scaler, mlp_weight=1)(probabilities, coordinates, 4, 4) == learned(probabilities, coordinates, 4, 4)
 
 
 @pytest.mark.parametrize("features", [

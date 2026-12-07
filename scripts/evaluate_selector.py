@@ -21,6 +21,7 @@ from src.models.selector import load_selector_checkpoint
 from src.pipeline import run_pipeline
 from src.selection.strategies import (
     LearnedBenefitSelector,
+    RankNormalizedHybridSelector,
     select_probability,
     select_random,
     select_uncertainty,
@@ -50,6 +51,7 @@ def evaluate(
     checkpoint_path=None,
     run_identity=None,
     restrict_fov=False,
+    include_hybrid=False,
 ):
     strategies = {
         "random": select_random,
@@ -57,6 +59,12 @@ def evaluate(
         "uncertainty": select_uncertainty,
         "learned": learned,
     }
+    if include_hybrid:
+        if learned is None:
+            raise ValueError("hybrid requires a learned selector")
+        strategies["hybrid"] = RankNormalizedHybridSelector(
+            learned.model, learned.scaler, learned.feature_names, mlp_weight=.75
+        )
     cases = [(name, budget) for budget in budgets for name in strategies]
     metrics = {case: SegmentationMetricsAccumulator(threshold) for case in cases}
     elapsed = dict.fromkeys(cases, 0.0)
@@ -194,6 +202,7 @@ def main() -> None:
         "--restrict-fov", action="store_true",
         help="Score predictions only inside the estimated retinal field of view",
     )
+    parser.add_argument("--include-hybrid", action="store_true", help="Include frozen hybrid w=.75 for uncached end-to-end timing")
     args = parser.parse_args()
     if min(args.budgets) <= 0 or len(set(args.budgets)) != len(args.budgets):
         parser.error("--budgets must be positive and unique")
@@ -273,6 +282,7 @@ def main() -> None:
         checkpoint_path=args.output.with_name(args.output.name + ".progress.json"),
         run_identity=identity,
         restrict_fov=args.restrict_fov,
+        include_hybrid=args.include_hybrid,
     )
     temporary_output = args.output.with_name(args.output.name + ".tmp")
     with temporary_output.open("w", newline="", encoding="utf-8") as stream:
