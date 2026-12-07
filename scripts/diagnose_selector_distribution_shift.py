@@ -47,6 +47,24 @@ def metrics(s,b):
  for k in KS:
   z=b[o[:min(k,len(o))]];r|={f'benefit_at_{k}':float(z.mean()),f'positive_rate_at_{k}':float((z>0).mean()),f'negative_rate_at_{k}':float((z<0).mean())}
  return r
+def aggregate_ranking(s,b,image_ids):
+ """Average within-image ranking metrics, matching selector-training selection."""
+ s=np.asarray(s,float);b=np.asarray(b,float);image_ids=np.asarray(image_ids)
+ if s.ndim!=1 or b.ndim!=1 or image_ids.ndim!=1 or not(len(s)==len(b)==len(image_ids)):
+  raise ValueError('ranking arrays must be one-dimensional and have equal length')
+ if not np.isfinite(s).all() or not np.isfinite(b).all():raise ValueError('non-finite ranking input')
+ images=np.unique(image_ids)
+ if not len(images):raise ValueError('cannot aggregate an empty ranking dataset')
+ per_image=[metrics(s[image_ids==image],b[image_ids==image]) for image in images]
+ correlations=[row['pooled_spearman'] for row in per_image]
+ finite=[q for q in correlations if q is not None]
+ out={'images':int(len(images)),'candidates':int(len(b)),'pooled_spearman':spear(s,b),
+      'mean_image_spearman':float(np.mean(finite)) if finite else None,
+      'undefined_image_spearman':int(len(correlations)-len(finite))}
+ for k in KS:
+  for name in ('benefit','positive_rate','negative_rate'):
+   field=f'{name}_at_{k}';out[field]=float(np.mean([row[field] for row in per_image]))
+ return out
 def csvout(p,rows):
  keys=list(dict.fromkeys(k for r in rows for k in r));t=p.with_suffix('.tmp')
  with t.open('w',newline='') as f:w=csv.DictWriter(f,fieldnames=keys);w.writeheader();w.writerows(rows)
@@ -116,7 +134,7 @@ def main():
   rows.append({'scope':scope,'kind':'standalone_benefit','schema':'none','name':'benefit',**summary(b)})
   baselines={'probability':f['original'][:,0],'uncertainty':f['original'][:,5],**scores_}
   for n,v in baselines.items():
-   sch=models[n]['schema'] if n in models else 'original';rows.append({'scope':scope,'kind':'predicted_score','schema':sch,'name':n,**summary(v)});per=[spear(v[ids_==im],b[ids_==im]) for im in np.unique(ids_)];ranking.append({'scope':scope,'selector':n,'images':len(np.unique(ids_)),'mean_image_spearman':float(np.mean([q for q in per if q is not None])) if any(q is not None for q in per) else None,**metrics(v,b)})
+   sch=models[n]['schema'] if n in models else 'original';rows.append({'scope':scope,'kind':'predicted_score','schema':sch,'name':n,**summary(v)});ranking.append({'scope':scope,'selector':n,**aggregate_ranking(v,b,ids_)})
   for n,m in models.items():
    x=m['scaler'].transform(torch.from_numpy(f[m['schema']]).float()).numpy()
    for j,name in enumerate(SCHEMAS[m['schema']]):rows.append({'scope':scope,'kind':'standardized_feature','schema':m['schema'],'name':f'{n}:{name}',**summary(x[:,j])})
