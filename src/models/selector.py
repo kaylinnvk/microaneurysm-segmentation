@@ -5,6 +5,7 @@ from itertools import pairwise
 from pathlib import Path
 
 import torch
+from src.numpy_checkpoint_compat import ensure_numpy_checkpoint_compat
 from torch import nn
 
 
@@ -140,6 +141,7 @@ def load_selector_checkpoint(
     map_location: str | torch.device = "cpu",
 ) -> tuple[BenefitMLP, FeatureStandardizer, dict]:
     """Load a selector model and return it with its fitted feature scaler."""
+    ensure_numpy_checkpoint_compat()
     checkpoint = torch.load(
         Path(path),
         map_location=map_location,

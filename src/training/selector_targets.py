@@ -259,6 +259,8 @@ def _append_image_shard(
 
 
 def _load_coarse_checkpoint(path: Path, device: torch.device):
+    from src.numpy_checkpoint_compat import ensure_numpy_checkpoint_compat
+    ensure_numpy_checkpoint_compat()
     checkpoint = torch.load(path, map_location="cpu", weights_only=False)
     settings = checkpoint.get("settings")
     if not isinstance(settings, dict) or not isinstance(settings.get("model"), dict):
@@ -275,6 +277,8 @@ def _load_coarse_checkpoint(path: Path, device: torch.device):
 
 
 def _load_patch_checkpoint(path: Path, device: torch.device):
+    from src.numpy_checkpoint_compat import ensure_numpy_checkpoint_compat
+    ensure_numpy_checkpoint_compat()
     checkpoint = torch.load(path, map_location="cpu", weights_only=False)
     model_config = checkpoint.get("model_config")
     if not isinstance(model_config, dict):

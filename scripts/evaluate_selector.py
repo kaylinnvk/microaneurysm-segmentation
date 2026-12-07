@@ -52,6 +52,7 @@ def evaluate(
     run_identity=None,
     restrict_fov=False,
     include_hybrid=False,
+    progress_every=5,
 ):
     strategies = {
         "random": select_random,
@@ -169,6 +170,9 @@ def evaluate(
                 refresh=False,
             )
             progress.update()
+            if (index + 1) % progress_every == 0 or index + 1 == image_count:
+                wall = perf_counter() - image_start
+                print(f"[{index + 1}/{image_count}] image={image_id} | configs={len(cases)} | wall={wall:.1f}s", flush=True)
 
     return [
         {
@@ -203,6 +207,7 @@ def main() -> None:
         help="Score predictions only inside the estimated retinal field of view",
     )
     parser.add_argument("--include-hybrid", action="store_true", help="Include frozen hybrid w=.75 for uncached end-to-end timing")
+    parser.add_argument("--progress-every", type=int, default=5)
     args = parser.parse_args()
     if min(args.budgets) <= 0 or len(set(args.budgets)) != len(args.budgets):
         parser.error("--budgets must be positive and unique")
@@ -210,6 +215,7 @@ def main() -> None:
         parser.error(
             "--threshold must be in [0, 1] and --patch-batch-size must be positive"
         )
+    if args.progress_every < 1: parser.error("--progress-every must be positive")
     if args.output.exists():
         parser.error(f"Output already exists: {args.output}")
     device = torch.device(args.device)
@@ -283,6 +289,7 @@ def main() -> None:
         run_identity=identity,
         restrict_fov=args.restrict_fov,
         include_hybrid=args.include_hybrid,
+        progress_every=args.progress_every,
     )
     temporary_output = args.output.with_name(args.output.name + ".tmp")
     with temporary_output.open("w", newline="", encoding="utf-8") as stream:

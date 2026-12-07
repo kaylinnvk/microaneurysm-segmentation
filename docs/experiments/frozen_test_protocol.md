@@ -47,3 +47,20 @@ and fusion with CUDA synchronization.
 coarse and exhaustive baselines.  Fixed-threshold selective methods report a
 single FROC operating point (lesion sensitivity, FP/image); a selector-wide
 threshold sweep is intentionally not part of this frozen protocol.
+
+## AIStation compatibility, logs, and resume
+
+Before loading trusted frozen checkpoints on NumPy 1.x, the shared checkpoint
+loader installs process-local `numpy._core` aliases for NumPy-2-pickled
+internals.  NumPy 2 is unchanged.  It does not alter checkpoint bytes,
+dependencies, architectures, or inference semantics.
+
+Run long jobs with `python -u ... > output.log 2>&1` (or `nohup`).  Cache
+generation validates and reuses complete records on restart.  Cached analysis
+and selector comparison use configuration-bound JSON state and reject a
+mismatch on `--resume`.  Cache generation reports storage estimates, periodic
+image/patch progress, elapsed/average/ETA, cumulative written bytes, and GPU
+peak memory.  Cached analysis and comparison already write `analysis.log` and
+resumable per-image state.  The uncached benchmark writes a configuration-bound
+progress JSON but its timing excludes metrics/checkpoint writes; use it only
+for deployment latency, never cached-analysis elapsed time.

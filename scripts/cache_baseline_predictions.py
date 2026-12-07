@@ -112,8 +112,9 @@ def main() -> None:
     parser.add_argument("--expected-patch-epoch", type=int)
     parser.add_argument("--min-free-gib", type=float, default=0.0)
     parser.add_argument("--estimate-only", action="store_true", help="Validate setup and report required cache storage without inference")
+    parser.add_argument("--progress-every", type=int, default=5)
     args = parser.parse_args()
-    if (args.patch_batch_size < 1 or args.max_images is not None and args.max_images < 1
+    if (args.patch_batch_size < 1 or args.progress_every < 1 or args.max_images is not None and args.max_images < 1
             or args.min_free_gib < 0):
         parser.error("batch size/max images must be positive and --min-free-gib non-negative")
     device = device_for(args.device)
@@ -143,24 +144,31 @@ def main() -> None:
         print(f"Cache plan validated: images={len(pairs)}, patch_size={patch_size}, stride={stride}, device={device}.")
         return
     cache.initialize()
+    started=time.perf_counter(); written_bytes=sum(p.stat().st_size for p in cache.root.glob('*.pt'))
+    print(f"Starting cache: dataset={args.dataset} split={args.split} images={len(pairs)} device={device} output={cache.root} | coarse={coarse_path.name} {checkpoint_sha256(coarse_path)} | patch={patch_path.name} {checkpoint_sha256(patch_path)}",flush=True)
     for index, (coarse_index, original_index) in enumerate(pairs, 1):
         coarse_sample, original_sample = coarse_ds[coarse_index], original_ds[original_index]
         image_id = original_sample["image_id"]
         if cache.complete(image_id):
-            print(f"[{index}/{len(pairs)}] verified cache hit {image_id}"); continue
-        started = time.perf_counter()
-        if device.type == "cuda": torch.cuda.reset_peak_memory_stats(device)
-        logits = coarse(coarse_sample["image"].unsqueeze(0).to(device))
-        coarse_probs = restore_probability_map(torch.sigmoid(logits)[0], coarse_sample["metadata"]).float().cpu()
-        exhaustive = reconstruct_probability_map(patch, original_sample["image"], patch_size, stride, args.patch_batch_size, device, return_patches=True)
-        individual = exhaustive["patch_probabilities"].float().cpu()
-        reconstructed, coverage = weighted_reconstruct(coarse_probs, individual, exhaustive["coordinates"], patch_size)
-        elapsed = time.perf_counter() - started
-        cache.save(image_id, {"coarse_probs": coarse_probs, "patch_probs": reconstructed, "target": original_sample["mask"],
-                              "coordinates": exhaustive["coordinates"], "candidate_coordinates": exhaustive["coordinates"],
-                              "individual_patch_probs": individual, "coverage": coverage.float(),
-                              "runtime_seconds": elapsed, "peak_gpu_memory_bytes": torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None})
-        print(f"[{index}/{len(pairs)}] cached {image_id} in {elapsed:.1f}s")
+            status='cache hit'
+        else:
+            started_image = time.perf_counter()
+            if device.type == "cuda": torch.cuda.reset_peak_memory_stats(device)
+            logits = coarse(coarse_sample["image"].unsqueeze(0).to(device))
+            coarse_probs = restore_probability_map(torch.sigmoid(logits)[0], coarse_sample["metadata"]).float().cpu()
+            exhaustive = reconstruct_probability_map(patch, original_sample["image"], patch_size, stride, args.patch_batch_size, device, return_patches=True)
+            individual = exhaustive["patch_probabilities"].float().cpu()
+            reconstructed, coverage = weighted_reconstruct(coarse_probs, individual, exhaustive["coordinates"], patch_size)
+            elapsed = time.perf_counter() - started_image
+            cache.save(image_id, {"coarse_probs": coarse_probs, "patch_probs": reconstructed, "target": original_sample["mask"],
+                                  "coordinates": exhaustive["coordinates"], "candidate_coordinates": exhaustive["coordinates"],
+                                  "individual_patch_probs": individual, "coverage": coverage.float(),
+                                  "runtime_seconds": elapsed, "peak_gpu_memory_bytes": torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None})
+            written_bytes+=(cache._path(image_id).stat().st_size);status=f'cached in {elapsed:.1f}s'
+        if index%args.progress_every==0 or index==len(pairs):
+            elapsed=time.perf_counter()-started;avg=elapsed/index;eta=avg*(len(pairs)-index);gpu=torch.cuda.max_memory_allocated(device)/2**30 if device.type=='cuda' else 0
+            print(f"[{index}/{len(pairs)}] {100*index/len(pairs):.1f}% | image={image_id} | patches={len(original_sample['image']) if False else len(cache.load(image_id)['coordinates'])} | {status} | elapsed={elapsed:.1f}s | avg={avg:.2f}s/image | ETA={eta:.0f}s | cache_written={written_bytes/2**30:.2f} GiB | GPU_peak={gpu:.2f} GiB",flush=True)
+    print(f"Completed cache: images={len(pairs)} runtime={time.perf_counter()-started:.1f}s output={cache.root}",flush=True)
 
 
 if __name__ == "__main__": main()

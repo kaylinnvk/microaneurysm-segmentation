@@ -21,6 +21,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from src.numpy_checkpoint_compat import ensure_numpy_checkpoint_compat
 
 from src.data_processing.datasets import RetinalDataset
 from src.evaluation.integrated import IntegratedMetricsAccumulator, finite_seconds
@@ -60,6 +61,7 @@ def _read_checkpoint(path: str | Path, label: str) -> tuple[Path, dict]:
     checkpoint_path = checkpoint_path.resolve()
     if not checkpoint_path.is_file():
         raise FileNotFoundError(f"{label} checkpoint not found: {checkpoint_path}")
+    ensure_numpy_checkpoint_compat()
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     if not isinstance(checkpoint, dict):
         raise TypeError(f"{label} checkpoint must contain a dictionary payload")
