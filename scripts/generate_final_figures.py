@@ -1,0 +1,293 @@
+"""Reproducibly generate final figures and tables from saved experiment outputs.
+
+Run from the repository root: ``python scripts/generate_final_figures.py``.
+The script deliberately uses CSV/JSON artifacts as its numerical source; it does
+not parse narrative documentation or run model inference.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+
+ROOT = Path(__file__).resolve().parents[1]
+OUT = ROOT / "outputs" / "final_figures"
+APP = OUT / "appendix"
+TAB = ROOT / "outputs" / "final_tables"
+PALETTE = {"random":"#999999", "probability":"#0072B2", "uncertainty":"#E69F00",
+           "v0":"#009E73", "v4b":"#56B4E9", "hybrid":"#CC79A7", "coarse":"#333333", "exhaustive":"#D55E00"}
+LABEL = {"random":"Random", "probability":"Probability", "uncertainty":"Uncertainty",
+         "v0":"V0", "v4b":"V4b", "hybrid":"Hybrid (V4b+uncertainty)", "coarse":"Coarse-only",
+         "exhaustive":"Exhaustive fusion"}
+
+def csv(path): return pd.read_csv(ROOT / path)
+def jload(path):
+    with open(ROOT / path, encoding="utf-8") as f: return json.load(f)
+def save(fig, name, appendix=False):
+    dest = APP if appendix else OUT
+    dest.mkdir(parents=True, exist_ok=True)
+    fig.tight_layout()
+    fig.savefig(dest / f"{name}.pdf", bbox_inches="tight")
+    fig.savefig(dest / f"{name}.png", dpi=300, bbox_inches="tight")
+    plt.close(fig)
+def style():
+    plt.rcParams.update({"font.size": 9, "axes.labelsize": 10, "axes.titlesize": 10,
+                         "legend.fontsize": 8, "pdf.fonttype": 42, "ps.fonttype": 42})
+
+def test_rows(dataset="ddr"):
+    prefix = f"outputs/{dataset}_test_frozen"
+    v0 = csv(f"{prefix}_v0/heuristic_selector_comparison.csv")
+    v0.loc[v0.selector == "learned", "selector"] = "v0"
+    v4 = csv(f"{prefix}_v4b_hybrid/heuristic_selector_comparison.csv")
+    v4.loc[v4.selector == "learned", "selector"] = "v4b"
+    frames = [v0, v4]
+    d = pd.concat(frames, ignore_index=True)
+    # Average random seeds; deterministic duplicate rows collapse identically.
+    keys = ["selector", "requested_budget"]
+    numeric = d.select_dtypes(include="number").columns.tolist()
+    return d.groupby(keys, as_index=False)[numeric].mean()
+
+def baseline_rows(dataset="ddr"):
+    path = "outputs/ddr_test_frozen_baselines_corrected/summary.json" if dataset == "ddr" else "outputs/idrid_test_frozen_baselines/summary.json"
+    s = jload(path)["threshold_sweep"]
+    d = pd.DataFrame(s)
+    return d[(d.threshold == .5) & d.configuration.isin(["uniform_a0", "uniform_a0.5"])].copy()
+
+def plot_external_quantitative(idrid, base):
+    """External IDRiD results; never combine them with frozen DDR aggregates."""
+    methods=["probability","uncertainty","v0","v4b","hybrid"]
+    for metric, ylabel, stem in [("dice","Dice","main_idrid_dice_vs_budget"), ("false_positives_per_image","False positives / image","main_idrid_fp_vs_budget")]:
+        fig,ax=plt.subplots(figsize=(6.5,3.8))
+        for m in methods:
+            z=idrid[idrid.selector==m].sort_values("requested_budget")
+            ax.plot(z.requested_budget,z[metric],"o-",color=PALETTE[m],label=LABEL[m])
+        for config,key,ls in [("uniform_a0","coarse","--"),("uniform_a0.5","exhaustive",":")]:
+            z=base[base.configuration==config]
+            if len(z): ax.axhline(z[metric].iloc[0],color=PALETTE[key],ls=ls,label=LABEL[key])
+        ax.set(xlabel="Patch budget K (patches/image)",ylabel=ylabel,xticks=[5,10,25]); ax.grid(axis="y",alpha=.25); ax.legend(frameon=False,ncol=2); save(fig,stem)
+    fig,ax=plt.subplots(figsize=(6.2,4.0)); froc=csv("outputs/idrid_test_frozen_baselines/froc.csv")
+    for config,key in [("uniform_a0","coarse"),("uniform_a0.5","exhaustive")]:
+        z=froc[froc.configuration==config].sort_values("false_positives_per_image")
+        ax.plot(z.false_positives_per_image,z.lesion_sensitivity,lw=2,color=PALETTE[key],label=LABEL[key])
+    for m in methods:
+        z=idrid[idrid.selector==m]
+        ax.scatter(z.false_positives_per_image,z.lesion_sensitivity,s=34,color=PALETTE[m],label=f"{LABEL[m]} (fixed K)")
+    ax.set(xlabel="False positives / image",ylabel="Lesion sensitivity"); ax.grid(alpha=.25); ax.legend(frameon=False,ncol=2); save(fig,"main_idrid_froc")
+
+def plot_cross_dataset(ddr, ddr_base, idrid, idrid_base):
+    methods=["uncertainty","v0","v4b","hybrid"]
+    fig,axs=plt.subplots(1,2,figsize=(10,3.9),sharey=True)
+    for ax, data, base, title in zip(axs,[ddr,idrid],[ddr_base,idrid_base],["DDR held-out test (n=225)","IDRiD external test (n=27)"]):
+        for m in methods:
+            z=data[data.selector==m].sort_values("requested_budget")
+            ax.plot(z.requested_budget,z.dice,"o-",color=PALETTE[m],label=LABEL[m])
+        for config,key,ls in [("uniform_a0","coarse","--"),("uniform_a0.5","exhaustive",":")]:
+            z=base[base.configuration==config]
+            ax.axhline(z.dice.iloc[0],color=PALETTE[key],ls=ls,label=LABEL[key])
+        ax.set(title=title,xlabel="Patch budget K",xticks=[5,10,25]); ax.grid(axis="y",alpha=.25)
+    axs[0].set_ylabel("Pooled Dice"); axs[1].legend(frameon=False,fontsize=7); save(fig,"main_cross_dataset_dice")
+    fig,axs=plt.subplots(1,2,figsize=(10,3.9),sharey=True)
+    for ax, data, base, title in zip(axs,[ddr,idrid],[ddr_base,idrid_base],["DDR held-out test (n=225)","IDRiD external test (n=27)"]):
+        for m in methods:
+            z=data[data.selector==m].sort_values("requested_budget")
+            ax.plot(z.requested_budget,z.lesion_sensitivity,"o-",color=PALETTE[m],label=LABEL[m])
+        for config,key,ls in [("uniform_a0","coarse","--"),("uniform_a0.5","exhaustive",":")]:
+            z=base[base.configuration==config]
+            ax.axhline(z.lesion_sensitivity.iloc[0],color=PALETTE[key],ls=ls,label=LABEL[key])
+        ax.set(title=title,xlabel="Patch budget K",xticks=[5,10,25]); ax.grid(axis="y",alpha=.25)
+    axs[0].set_ylabel("Lesion sensitivity"); axs[1].legend(frameon=False,fontsize=7); save(fig,"main_cross_dataset_lesion_sensitivity")
+
+def plot_budget_metrics(d, base):
+    methods = ["random", "probability", "uncertainty", "v0", "v4b", "hybrid"]
+    specs = [("dice", "Dice", "main_heldout_dice_vs_budget"),
+             ("lesion_sensitivity", "Lesion sensitivity", "main_heldout_lesion_sensitivity_vs_budget"),
+             ("false_positives_per_image", "False positives / image", "main_heldout_fp_vs_budget")]
+    for metric, ylabel, name in specs:
+        fig, ax = plt.subplots(figsize=(6.7, 3.8))
+        for m in methods:
+            x = d[d.selector == m].sort_values("requested_budget")
+            if len(x): ax.plot(x.requested_budget, x[metric], "o-", label=LABEL[m], color=PALETTE[m])
+        if metric in base:
+            coarse = base.loc[base.configuration == "uniform_a0", metric]
+            exhaustive = base.loc[base.configuration == "uniform_a0.5", metric]
+            if len(coarse): ax.axhline(coarse.iloc[0], color=PALETTE["coarse"], ls="--", label=LABEL["coarse"])
+            if len(exhaustive): ax.axhline(exhaustive.iloc[0], color=PALETTE["exhaustive"], ls=":", label=LABEL["exhaustive"])
+        ax.set(xlabel="Patch budget K (patches/image)", ylabel=ylabel, xticks=[5, 10, 25])
+        ax.legend(ncol=2, frameon=False); ax.grid(axis="y", alpha=.25); save(fig, name)
+
+def plot_froc(d, base):
+    fig, ax = plt.subplots(figsize=(6.2, 4.0))
+    froc = csv("outputs/ddr_test_frozen_baselines_corrected/froc.csv")
+    # Raw FROC contains configuration/threshold rows; label only requested curves.
+    for config, label, color in [("uniform_a0", "Coarse-only", PALETTE["coarse"]), ("uniform_a0.5", "Exhaustive fusion", PALETTE["exhaustive"])]:
+        z = froc[froc.configuration == config].sort_values("false_positives_per_image")
+        if len(z): ax.plot(z.false_positives_per_image, z.lesion_sensitivity, color=color, lw=2, label=label)
+    for m in ["random", "probability", "uncertainty", "v0", "v4b", "hybrid"]:
+        z = d[d.selector == m]
+        ax.scatter(z.false_positives_per_image, z.lesion_sensitivity, s=35, color=PALETTE[m], marker="o", label=f"{LABEL[m]} (fixed K)")
+    ax.set(xlabel="False positives / image", ylabel="Lesion sensitivity"); ax.grid(alpha=.25)
+    ax.legend(frameon=False, ncol=2); save(fig, "main_heldout_froc")
+
+def plot_runtime(d):
+    r = csv("outputs/ddr_test_frozen_runtime_v2/runtime_summary.csv")
+    fig, ax = plt.subplots(figsize=(6.7, 3.8))
+    for m, z in r.groupby("configuration"):
+        base = m.split("_")[0]
+        ax.plot(z.budget.astype(str), z.mean_seconds, "o", color=PALETTE.get(base, "#555555"), label=m.replace("_", " "))
+    ax.set(yscale="log", ylabel="End-to-end latency (s/image)", xlabel="Method and patch budget")
+    ax.tick_params(axis="x", rotation=45); ax.grid(axis="y", alpha=.25); ax.legend(frameon=False, ncol=2); save(fig, "main_runtime_vs_budget")
+    # Merge runtime labels with results where exact frozen configuration is available.
+    rd = r.rename(columns={"configuration":"runtime_configuration"}).copy()
+    mapping = {"probability":"probability", "uncertainty":"uncertainty", "random":"random", "learned":"v0", "hybrid_w0.75":"hybrid"}
+    points=[]
+    for _, x in rd.iterrows():
+        key=mapping.get(x.runtime_configuration)
+        if key and str(x.budget).isdigit():
+            q=d[(d.selector==key)&(d.requested_budget==int(x.budget))]
+            if len(q): points.append((key,int(x.budget),x.mean_seconds,q.dice.iloc[0]))
+    fig, ax=plt.subplots(figsize=(6.2,4.0))
+    for m,k,t,di in points: ax.scatter(t,di,color=PALETTE[m],s=48); ax.annotate(f"{LABEL[m]}, K={k}",(t,di),xytext=(4,3),textcoords="offset points",fontsize=7)
+    ax.set(xscale="log",xlabel="End-to-end latency (s/image; log scale)",ylabel="Pooled Dice"); ax.grid(alpha=.25); save(fig,"main_quality_runtime_tradeoff")
+    # Candidate scaling (only methods with retained timing rows).
+    z=r[r.configuration.str.contains("uncertainty|learned|hybrid", regex=True)].copy()
+    fig,ax=plt.subplots(figsize=(6.2,3.8))
+    for m,g in z.groupby("configuration"):
+        ax.plot(g.mean_selected_patches,g.mean_seconds,"o-",label=m.replace("_"," "))
+    ax.set(xlabel="Selected candidate patches / image",ylabel="End-to-end latency (s/image)",yscale="log"); ax.grid(alpha=.25); ax.legend(frameon=False); save(fig,"appendix_candidate_count_latency",True)
+
+def plot_ablations():
+    seed=csv("outputs/selector/expanded_variant_analysis/variant_seed_aggregate.csv")
+    fig,ax=plt.subplots(figsize=(6.4,3.8))
+    for k, z in seed[seed.metric=="mean_benefit"].groupby("k"):
+        z=z.set_index("variant").reindex(["v4a","v4b","v4c"])
+        ax.errorbar(z.index, z["mean"], yerr=z["std"], marker="o", capsize=3,label=f"K={k}")
+    ax.set(xlabel="Feature variant",ylabel="OOF benefit@K (mean across images)"); ax.grid(axis="y",alpha=.25); ax.legend(frameon=False); save(fig,"appendix_oof_topk_feature_ablation",True)
+    rank=csv("outputs/selector/combined_shift_v0_v4/ranking_summary_corrected.csv")
+    z=rank[rank.selector.isin(["v0","v4b","v4c","uncertainty","probability"])].copy()
+    fig,ax=plt.subplots(figsize=(6.6,3.8))
+    for scope,g in z.groupby("scope"):
+        g=g.set_index("selector")
+        ax.scatter(g.index, g.benefit_at_5, s=55,label=scope.replace("_"," "))
+    ax.set(xlabel="Selector",ylabel="Benefit@5"); ax.grid(axis="y",alpha=.25); ax.legend(frameon=False); save(fig,"appendix_oof_vs_ddr_ranking_gap",True)
+    h=csv("outputs/ddr_valid_v4b_uncertainty_hybrid/hybrid_selector_comparison.csv")
+    h["mlp_weight"] = h.selector.str.extract(r"hybrid_w([0-9.]+)")[0].astype(float)
+    fig,axs=plt.subplots(1,3,figsize=(9,3.2),sharex=True)
+    for ax,col,lab in zip(axs,["dice","lesion_sensitivity","false_positives_per_image"],["Dice","Lesion sensitivity","FP/image"]):
+        for k,g in h.groupby("requested_budget"): ax.plot(g.mlp_weight,g[col],"o-",label=f"K={k}")
+        ax.set(xlabel="MLP weight",ylabel=lab); ax.grid(alpha=.25)
+    axs[0].legend(frameon=False); save(fig,"appendix_hybrid_weight_ablation",True)
+
+def plot_mlp_development_summary():
+    """OOF standalone-benefit ranking; not a downstream segmentation figure."""
+    original=csv("outputs/selector/combined_shift_v0_v4/ranking_summary_corrected.csv")
+    v0=original[(original.scope=="oof_selector_validation")&(original.selector=="v0")]
+    early=csv("outputs/selector_variant_analysis_20261204/variant_seed_aggregate.csv")
+    expanded=csv("outputs/selector/expanded_variant_analysis/variant_seed_aggregate.csv")
+    all_rows=[]
+    for k in [5,10,25]:
+        if len(v0): all_rows.append({"variant":"v0","k":k,"mean":v0.iloc[0][f"benefit_at_{k}"],"std":0.0})
+    for frame in [early,expanded]:
+        z=frame[frame.metric=="mean_benefit"][["variant","k","mean","std"]]
+        all_rows.extend(z.to_dict("records"))
+    d=pd.DataFrame(all_rows); order=["v0","v1","v2","v3","v4a","v4b","v4c"]
+    fig,ax=plt.subplots(figsize=(7.2,3.8))
+    for k,g in d.groupby("k"):
+        g=g.set_index("variant").reindex(order)
+        ax.errorbar(order,g["mean"],yerr=g["std"],marker="o",capsize=3,label=f"K={k}")
+    ax.axvspan(4.5,5.5,color="#56B4E9",alpha=.12); ax.annotate("V4b",(5,.50),ha="center",fontsize=8)
+    ax.set(xlabel="Selector variant",ylabel="OOF standalone benefit@K (mean/image)")
+    ax.grid(axis="y",alpha=.25); ax.legend(frameon=False,ncol=3); save(fig,"main_mlp_ablation_summary")
+
+def qualitative_inventory():
+    """Record which requested qualitative assets can be made without inference."""
+    lines=["# Qualitative figure source inventory","","No prediction cache or saved full-resolution prediction masks is present in the repository. The frozen archives retain per-image confusion counts, metrics and selected indices, but not thresholded masks or probability maps. Therefore TP/FP/FN overlays cannot be reconstructed without rerunning inference, which this workflow deliberately does not do.","","## Candidate examples from saved per-image metrics","", "| Dataset | Intended role | Selected image/method/budget | Available evidence |", "|---|---|---|---|"]
+    for dataset, directory in [("DDR","outputs/ddr_test_frozen_v4b_hybrid/intermediate/images"),("IDRiD","outputs/idrid_test_frozen_v4b_hybrid/intermediate/images")]:
+        records=[]
+        for path in (ROOT/directory).glob("*.json"):
+            payload=jload(path.relative_to(ROOT)); records += payload.get("rows",[])
+        d=pd.DataFrame(records)
+        if len(d):
+            d=d[(d.selector.isin(["learned","hybrid"]))&(d.requested_budget==5)]
+            for label,row in [("Good Dice",d.loc[d.dice.idxmax()]),("Low Dice / failure",d.loc[d.dice.idxmin()]),("High FP",d.loc[d.false_positives_per_image.idxmax()])]:
+                lines.append(f"| {dataset} | {label} | {row.image_id}; {row.selector}; K=5 | Dice={row.dice:.3f}, sensitivity={row.sensitivity:.3f}, lesion sensitivity={row.lesion_sensitivity:.3f}, FP/image={row.false_positives_per_image:.1f} |")
+    lines += ["", "To create the requested four-panel qualitative figures later, retain the original prediction cache (coarse, patch and per-patch probabilities) or export thresholded masks for the selected examples. Then rerun only a visualization script; do not change models, thresholds, or selected patches."]
+    (OUT/"qualitative_figure_inventory.md").write_text("\n".join(lines)+"\n",encoding="utf-8")
+
+def plot_diagnosis(base):
+    comp=csv("outputs/ddr_valid_analysis_uniform_a100/lesion_complementarity.csv")
+    sums=comp[["both","coarse_only","refined_only","neither"]].sum()
+    fig,ax=plt.subplots(figsize=(5.4,3.8)); ax.bar(sums.index,[*sums],color=["#0072B2","#009E73","#E69F00","#999999"]); ax.set(ylabel="Lesions",xlabel="Detection category"); ax.tick_params(axis="x",rotation=20); save(fig,"appendix_lesion_complementarity",True)
+
+def plot_empty_image_fp(d, base):
+    z=d.copy(); z["empty_fp_per_image"] = z.empty_image_false_positives / z.empty_images
+    fig,ax=plt.subplots(figsize=(6.5,3.8))
+    for m,g in z.groupby("selector"):
+        ax.plot(g.requested_budget, g.empty_fp_per_image, "o-", color=PALETTE[m], label=LABEL[m])
+    b=base[base.configuration=="uniform_a0"]
+    if len(b): ax.axhline(b.empty_image_false_positives.iloc[0]/b.empty_images.iloc[0], color=PALETTE["coarse"],ls="--",label="Coarse-only")
+    ax.set(xlabel="Patch budget K (patches/image)",ylabel="FP / lesion-free image",xticks=[5,10,25]); ax.grid(axis="y",alpha=.25); ax.legend(frameon=False,ncol=2); save(fig,"appendix_false_positives_lesion_free_test",True)
+
+def tables(d, base, idrid=None, idrid_base=None):
+    TAB.mkdir(parents=True,exist_ok=True)
+    main=d[d.selector.isin(["random","probability","uncertainty","v0","v4b","hybrid"])][["selector","requested_budget","dice","precision","sensitivity","lesion_sensitivity","false_positives_per_image"]].copy()
+    main["selector"]=main.selector.map(LABEL); main=main.rename(columns={"selector":"Method","requested_budget":"K","dice":"Dice (pooled)","precision":"Precision (pooled)","sensitivity":"Recall (pooled)","lesion_sensitivity":"Lesion sensitivity","false_positives_per_image":"FP/image"})
+    runtime=csv("outputs/ddr_test_frozen_runtime_v2/runtime_summary.csv")
+    ablation=csv("outputs/selector/expanded_variant_analysis/variant_seed_aggregate.csv")
+    ranking=csv("outputs/selector/combined_shift_v0_v4/ranking_summary_corrected.csv")
+    settings=pd.DataFrame([["Dataset split","DDR: 383 train / 149 validation / 225 held-out test"],["Patches","256×256 native; stride 128"],["Budgets","K=5, 10, 25"],["Fusion / threshold","uniform, α=0.5 / 0.5"],["Primary hybrid","V4b seed 43 + uncertainty, weight 0.75"]],columns=["Setting","Frozen value"])
+    pairs=pd.DataFrame({"Comparison":["No saved paired-bootstrap intervals were found in raw output artifacts"],"Status":["Not generated; do not infer confidence intervals from pooled summaries"]})
+    all_tables={"frozen_settings":settings,"main_heldout_results":main,"runtime_speedups":runtime,"mlp_feature_ablations":ablation,"ranking_generalization":ranking,"paired_statistical_comparisons":pairs,"quality_runtime_tradeoffs":runtime}
+    if idrid is not None:
+        external=idrid[idrid.selector.isin(["probability","uncertainty","v0","v4b","hybrid"])][["selector","requested_budget","dice","precision","sensitivity","lesion_sensitivity","false_positives_per_image"]].copy()
+        external["selector"]=external.selector.map(LABEL); external=external.rename(columns={"selector":"Method","requested_budget":"K","dice":"Dice (pooled)","precision":"Precision (pooled)","sensitivity":"Recall (pooled)","lesion_sensitivity":"Lesion sensitivity","false_positives_per_image":"FP/image"})
+        bases=[]
+        for name, b in [("DDR",base),("IDRiD external",idrid_base)]:
+            for config, method in [("uniform_a0","Coarse-only"),("uniform_a0.5","Exhaustive fusion")]:
+                z=b[b.configuration==config].iloc[0]
+                bases.append({"Dataset":name,"Method":method,"Dice":z.dice,"Lesion sensitivity":z.lesion_sensitivity,"FP/image":z.false_positives_per_image})
+        all_tables["idrid_external_results"]=external
+        all_tables["cross_dataset_baselines"]=pd.DataFrame(bases)
+    for name, frame in all_tables.items():
+        frame = frame.round(4)
+        cols = list(frame.columns)
+        def cell(v): return "" if pd.isna(v) else str(v)
+        lines = ["| " + " | ".join(cols) + " |", "| " + " | ".join(["---"] * len(cols)) + " |"]
+        lines += ["| " + " | ".join(cell(v) for v in row) + " |" for row in frame.itertuples(index=False, name=None)]
+        (TAB/f"{name}.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        (TAB/f"{name}.tex").write_text(frame.to_latex(index=False,escape=True),encoding="utf-8")
+
+def manifest():
+    text="""# Figure manifest
+
+All figures are regenerated by `python scripts/generate_final_figures.py` from saved CSV/JSON artifacts. PDF files are vector; PNG files are 300 DPI.
+
+## Main report (recommended)
+
+| File stem | Source data | Suggested caption and limitation |
+|---|---|---|
+| `main_heldout_dice_vs_budget` | frozen selector CSVs and corrected baseline JSON | Held-out pooled Dice by budget. Random is seed-averaged; pooled metrics have no image-level error bars. |
+| `main_idrid_dice_vs_budget` | frozen IDRiD selector CSVs and baseline JSON | External pooled Dice, separately displayed from DDR. |
+| `main_idrid_fp_vs_budget` / `main_idrid_froc` | frozen IDRiD selector CSVs and baseline FROC CSV | External FP burden and FROC; curves are baselines and selector markers are fixed-threshold points. |
+| `main_cross_dataset_dice` / `main_cross_dataset_lesion_sensitivity` | DDR and IDRiD frozen summaries | Side-by-side, never pooled across datasets. |
+| `main_mlp_ablation_summary` | OOF variant seed aggregates and corrected ranking CSV | V4b has the strongest expanded-feature OOF standalone-benefit ranking at small budgets; this is not downstream quality. |
+| `main_heldout_lesion_sensitivity_vs_budget` | same | Held-out lesion sensitivity by budget. Fixed threshold 0.5 only. |
+| `main_heldout_fp_vs_budget` | same | False-positive burden per image. This is an image average, unlike pooled Dice. |
+| `main_heldout_froc` | corrected baseline FROC CSV and frozen selector CSVs | Baselines are curves; selective methods are fixed-threshold operating points, not curves. |
+| `main_runtime_vs_budget` | uncached frozen runtime CSV | End-to-end measured runtime; hardware/run conditions are those stored in the benchmark output. |
+| `main_quality_runtime_tradeoff` | runtime CSV plus frozen selector CSVs | Quality--runtime relationship; V4b/hybrid overhead is included where timing is available. |
+
+## Appendix/supporting figures
+
+The appendix contains the candidate-count latency, OOF feature ablation, OOF-to-DDR ranking gap, hybrid-weight ablation, lesion complementarity, and lesion-free test-image FP figures. `main_mlp_ablation_summary` is ranking evidence, not downstream quality. `qualitative_figure_inventory.md` documents why no TP/FP/FN overlays were fabricated: full-resolution prediction masks/cache records are unavailable. Paired-bootstrap figures are omitted because saved paired bootstrap arrays are unavailable.
+"""
+    (OUT/"figure_manifest.md").write_text(text,encoding="utf-8")
+
+def main():
+    style(); d=test_rows(); base=baseline_rows(); idrid=test_rows("idrid"); idrid_base=baseline_rows("idrid")
+    plot_budget_metrics(d,base); plot_froc(d,base); plot_external_quantitative(idrid,idrid_base); plot_cross_dataset(d,base,idrid,idrid_base)
+    plot_runtime(d); plot_ablations(); plot_mlp_development_summary(); plot_diagnosis(base); plot_empty_image_fp(d,base); qualitative_inventory(); tables(d,base,idrid,idrid_base); manifest()
+    print(f"Wrote figures to {OUT} and tables to {TAB}")
+if __name__ == "__main__": main()
