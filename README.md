@@ -1,112 +1,246 @@
 # Learning Where to Refine: Benefit-Aware Patch Selection for Microaneurysm Segmentation
 
-DDA4220 Deep Learning · The Chinese University of Hong Kong, Shenzhen
+**DDA4220 Deep Learning · The Chinese University of Hong Kong, Shenzhen**
+**Team:** Clementine (Coarse U-Net), Melinda (Patch U-Net), Catherine (learned selector), and Kaylinn (data, integration, and final evaluation).
 
-## Overview
+Microaneurysms (MAs) are tiny retinal lesions associated with diabetic retinopathy. Full-resolution refinement can recover MAs, but running a Patch U-Net everywhere is expensive and can introduce false positives. This project asks:
 
-Microaneurysms are small retinal lesions associated with diabetic retinopathy. Their small size makes accurate segmentation challenging, especially when retinal images are downsampled.
+> Can a selector learn which patches are worth refining, so a two-stage system retains exhaustive-refinement quality with far fewer Patch U-Net evaluations?
 
-This project investigates whether **learning which patches benefit most from high-resolution refinement** can improve segmentation efficiency under limited computational budgets.
+Our system first produces a coarse full-image probability map, ranks native-resolution candidate patches, runs a Patch U-Net on only the top-*K* candidates, and fuses those predictions into the coarse map.
 
-Our proposed pipeline:
+![Selective-refinement pipeline](docs/assets/pipeline_architecture.svg)
 
-1. **Coarse U-Net:** Generate initial segmentation predictions.
-2. **Patch Generation:** Identify candidate regions for refinement.
-3. **Patch Selection:** Compare random, probability-based, uncertainty-based, and learned benefit-aware selection.
-4. **Patch U-Net:** Refine selected regions at high resolution.
-5. **Evaluation:** Compare lesion sensitivity, false positives per image, Dice score, and runtime across fixed patch budgets.
+Candidate coordinates are native-image `(x, y)` top-left locations. The final protocol uses 256 × 256 patches, stride 128, uniform overlap aggregation, fusion `alpha=0.5`, and threshold `0.5`. See [interfaces](docs/interfaces.md) and [the frozen protocol](docs/frozen_test_protocol.md).
 
-## Datasets
+## Project overview and key findings
 
-- **DDR:** Model development and training.
-- **IDRiD:** External evaluation.
+- **Oracle diagnostics showed potential, not a deployable solution.** On DDR validation, a ground-truth-dependent standalone-benefit oracle reached Dice 0.47716 at *K*=25, versus 0.46461 for exhaustive equal fusion.
+- **Learned ranking improved a local development target, but not final segmentation consistently.** The morphology-aware V4b MLP was the strongest expanded-feature model for OOF standalone benefit at small budgets, while simple probability/uncertainty heuristics achieved higher selective Dice on frozen DDR test at *K*=25.
+- **Selective refinement can be efficient on DDR.** Frozen uncertainty selection at *K*=25 reached Dice 0.28579 versus 0.29099 for exhaustive fusion (98.21% of exhaustive Dice), with measured 100.40 ms/image versus 486.24 ms/image for exhaustive fusion.
+- **Refinement did not transfer reliably to IDRiD.** On the external 27-image IDRiD test set, coarse-only Dice was 0.3598 and every tested refinement configuration was lower. DDR and IDRiD are reported separately and are never pooled.
+- **Feature cost matters.** V4b and hybrid used fewer Patch U-Net evaluations but were slower than exhaustive fusion in the measured DDR benchmark because current morphology extraction is expensive.
+- **Background selection is an observed limitation, not a complete explanation.** The post-hoc FOV audit found genuine out-of-FOV selections for learned methods. A separate DDR-validation filtering ablation did not consistently improve Dice; its patch-count reductions are not measured latency savings.
 
-Datasets are not included in this repository.
+The frozen protocol and saved result documents linked below are the numerical source of truth.
 
-## Final reproducible pipeline
+## Methodology
 
-The final report uses the frozen coarse U-Net, Patch U-Net, V0 selector, and
-V4b (seed 43) selector specified in
-[the frozen protocol](docs/frozen_test_protocol.md). Final evaluation uses
-native 256 x 256 patches with stride 128, uniform overlap aggregation,
-alpha=0.5 fusion, threshold=0.5, and K=5/10/25. The validation-selected
-hybrid is V4b/uncertainty percentile-rank fusion with V4b weight 0.75.
+### Data and preprocessing
 
-Use [the final DDR results](docs/final_evaluation_results.md) and
-[external IDRiD results](docs/external_idrid_evaluation.md) as the source of
-truth; IDRiD is external evaluation and is not pooled with DDR. The final
-figure/table inventory and all ignored-artifact locations are recorded in
-[the archival manifest](docs/report/artifact_backup_manifest.md).
+DDR supplies 383/149/225 train/validation/test images. IDRiD's official 27-image test set is an external evaluation set; it was not used for fine-tuning or threshold optimization in the frozen workflow. RGB images are aspect-preservingly resized and padded to 1024 × 1024 for the Coarse U-Net, then probabilities are restored to native resolution. MA masks are binarized with `mask > 0`.
 
-Checkpoints, saved outputs, prediction caches, raw data, and AIStation
-environment exports are deliberately excluded from Git. They must be restored
-from the team OneDrive archive according to the archival manifest before
-reproducing frozen results.
+See [data layout and preprocessing](docs/data.md), [coordinate conventions](docs/interfaces.md), and [the frozen protocol](docs/frozen_test_protocol.md).
 
-## Repository Structure
+### Two-stage segmentation and selection
+
+| Component | Role in the final pipeline |
+| --- | --- |
+| **Coarse U-Net** | Processes the 1024 × 1024 preprocessed image and restores a native-resolution probability map. |
+| **Patch U-Net** | Predicts selected 256 × 256 native-resolution crops. It is evaluated exhaustively only for the reference method. |
+| **Random** | Deterministic per-image shuffled candidates; results average five frozen seeds. |
+| **Probability** | Ranks candidates by maximum coarse probability. |
+| **Uncertainty** | Ranks candidates by mean binary entropy. |
+| **V0** | Seven coarse-probability/entropy features in a 7 → 32 → 16 → 1 MLP (801 parameters). |
+| **V4b** | V0 features plus morphology features in a 22 → 32 → 16 → 1 MLP (1,281 parameters). |
+| **Hybrid** | Stable within-image percentile-rank combination: 0.75 V4b + 0.25 uncertainty. |
+
+For a selected-patch union \(U_K\), overlapping Patch U-Net probabilities are uniformly averaged and fused as \(p_{final}=(1-\alpha)p_{coarse}+\alpha p_{patch}\) inside \(U_K\); coarse probability is retained elsewhere. Final masks threshold `p_final >= 0.5`.
+
+The learned target is a **standalone local lesion TP gain minus FP gain**, not global Dice gain. Its construction uses out-of-fold segmentation predictions to prevent leakage, while deployable selectors use only coarse-probability-derived features. The [paper-writing notes](docs/report/learned_selector_paper_notes.md) and [MLP experiment log](docs/mlp_selector_experiments.md) contain full OOF, normalisation, architecture, and ablation details.
+
+## Key experimental results
+
+### Dataset scope
+
+| Dataset / split | Images | Role | Status |
+| --- | ---: | --- | --- |
+| DDR train / validation / test | 383 / 149 / 225 | Development / final frozen internal test | DDR test is final held-out quality evidence. |
+| IDRiD official test | 27 | External frozen quality evaluation | Separate report; no runtime benchmark. |
+| DDR validation | 149 | Development and exploratory FOV filtering | Not final test evidence. |
+
+### Final frozen DDR test: selected operating points
+
+All rows use `alpha=0.5` and threshold `0.5`; random is the mean of five frozen seed-specific pooled results. Dice is pooled pixel Dice, lesion sensitivity uses one-to-one 8-connected lesion matching, and FP/image is unmatched predicted components per image.
+
+| Method | Budget | Dice | Lesion sensitivity | FP/image |
+| --- | ---: | ---: | ---: | ---: |
+| Coarse only | 0 | 0.26738 | 47.48% | 10.498 |
+| Exhaustive equal fusion | all | **0.29099** | **50.56%** | 11.373 |
+| Probability | 25 | 0.28539 | 47.82% | 10.227 |
+| Uncertainty | 25 | **0.28579** | 47.62% | 10.182 |
+| V0 | 25 | 0.27563 | 48.36% | 10.116 |
+| V4b | 25 | 0.27385 | 47.33% | 9.804 |
+| Hybrid | 25 | 0.27592 | 47.43% | **9.756** |
+
+![DDR held-out Dice versus patch budget](docs/assets/ddr_dice_vs_budget.png)
+
+[*PDF version*](docs/assets/ddr_dice_vs_budget.pdf) · Full metric tables, bootstrap comparisons, FROC interpretation, and all budgets are in [the frozen DDR results](docs/final_evaluation_results.md). The prespecified learned comparison was hybrid *K*=5 versus uncertainty *K*=5: Dice difference −0.00660 (nominal 95% CI [−0.01182, −0.00179]); it did not demonstrate an overall learned-selector advantage.
+
+### External IDRiD test
+
+| Method | Budget | Dice | Lesion sensitivity | FP/image |
+| --- | ---: | ---: | ---: | ---: |
+| Coarse only | 0 | **0.3598** | 36.31% | 6.407 |
+| Exhaustive equal fusion | all | 0.2434 | 36.77% | 9.111 |
+| Random | 5 | 0.3559 | **36.42%** | 6.763 |
+| Uncertainty | 5 | 0.3103 | 33.18% | **5.741** |
+| V0 | 5 | 0.3439 | 34.56% | 6.148 |
+| V4b | 5 | 0.3482 | 34.65% | 6.444 |
+| Hybrid | 5 | 0.3262 | 34.10% | 6.037 |
+
+![DDR and IDRiD Dice shown separately](docs/assets/cross_dataset_dice.png)
+
+[*PDF version*](docs/assets/cross_dataset_dice.pdf) · IDRiD comparisons show relative degradation among selectors, not evidence that refinement improves over coarse-only. See [external IDRiD evaluation](docs/external_idrid_evaluation.md).
+
+### Development, efficiency, and exploratory diagnostics
+
+| Question | Evidence | Finding |
+| --- | --- | --- |
+| Can benefit ranking improve? | OOF ablation | V4b achieved OOF standalone benefit@5/@10/@25 of **0.490/0.377/0.178**, strongest expanded model at K=5/10. |
+| Did it transfer to final segmentation? | DDR validation and frozen test | No consistent gain: DDR-test V4b Dice was 0.27385 and uncertainty 0.28579 at K=25. |
+| What is the DDR quality–efficiency trade-off? | Uncached RTX 2080 Ti benchmark | Uncertainty K=25: 100.40 ms/image, median 90.91 ms, 4.843× speedup versus exhaustive; V4b/hybrid were slower than exhaustive. |
+| Does FOV filtering explain the gap? | Post-hoc caches and DDR validation | DDR K=25 zero-FOV rates: V0 18.42%, V4b 24.50%, hybrid 23.72%; filtering/refilling did not consistently improve Dice. |
+
+![DDR quality–runtime trade-off](docs/assets/ddr_quality_runtime_tradeoff.png)
+
+[*PDF version*](docs/assets/ddr_quality_runtime_tradeoff.pdf) · Runtime is measured **only on DDR**. FOV-Skip and Benefit-Gate reduce cached patches in an exploratory validation reconstruction; they do **not** establish deployment latency savings. See [MLP development](docs/mlp_selector_experiments.md), [DDR results](docs/final_evaluation_results.md), and [FOV analysis](docs/experiments/fov_selection_analysis.md).
+
+## Qualitative results
+
+The following purposively selected examples illustrate observed behaviours; they are not representative estimates of aggregate performance. Green/red/blue marks lesion-level one-to-one matched TP / FP / FN components. A 7 × 7 display-only dilation improves visibility of microscopic lesions; it does not alter predictions or metrics.
+
+![Qualitative segmentation comparison: V4b-only hit, high-FP failure, and external degradation](docs/assets/qualitative_segmentation_comparison.png)
+
+[*PDF version*](docs/assets/qualitative_segmentation_comparison.pdf) · DDR `20170506085734414` contains a V4b-preserved hit; DDR `007-4850-300` illustrates a high-FP failure; IDRiD `IDRiD_63` illustrates refinement degradation.
+
+![Actual frozen K=5 patch selections](docs/assets/qualitative_patch_selection.png)
+
+[*PDF version*](docs/assets/qualitative_patch_selection.pdf) · DDR `007-3873-200` and `20170517104426637` show actual uncertainty, V0, V4b, and hybrid candidate boundaries. Genuine background selections are retained; zero-FOV counts use the diagnostic RGB FOV mask rather than changing rankings.
+
+The complete qualitative inventory and appendix panels remain in the OneDrive/output archive; regenerate them with [`scripts/generate_qualitative_figures.py`](scripts/generate_qualitative_figures.py) after restoring the listed cache records.
+
+## Repository structure
 
 ```text
 microaneurysm-segmentation/
-├── configs/                 # Dataset and experiment settings
-├── data/
-│   ├── raw/                 # Original datasets (not tracked)
-│   ├── processed/           # Preprocessed data (not tracked)
-│   └── splits/              # Train/validation/test splits
+├── configs/                         # Dataset, experiment, selector configurations
+├── data/splits/{ddr,idrid}/         # Tracked split manifests (images are ignored)
 ├── src/
-│   ├── data_processing/     # Dataset loading, preprocessing, patches
-│   ├── models/              # Coarse U-Net, patch U-Net, MLP selector
-│   ├── selection/           # Patch selection strategies
-│   ├── training/            # Model training code
-│   ├── evaluation/          # Metrics and benchmarking
-│   └── pipeline.py          # End-to-end integration
-├── scripts/                 # Executable scripts
-├── notebooks/               # Exploration and cloud notebooks
-├── tests/                   # Automated tests
-├── docs/                    # Technical documentation
-├── results/                 # Shareable experiment summaries
-└── outputs/                 # Checkpoints and predictions (not tracked)
+│   ├── data_processing/             # Loaders, resize/pad, coordinates, patch/FOV caches
+│   ├── models/                      # Coarse U-Net, Patch U-Net, selector MLP
+│   ├── selection/                   # Features, benefit target, ranking strategies
+│   ├── evaluation/                  # Metrics, merging, full-image evaluation
+│   ├── training/                    # Model/selector training helpers
+│   └── pipeline.py                  # End-to-end integration
+├── scripts/                         # Evaluation and figure-generation entry points
+├── docs/{assets,experiments,report}/# README figures, analyses, report resources
+├── outputs/                         # Ignored saved results/figures/checkpoints
+└── predictions/                     # Ignored frozen prediction caches
 ```
 
-## Getting Started
+Important final entry points are `scripts/compare_cached_selectors.py`, `scripts/benchmark_frozen_selectors.py`, `scripts/generate_final_figures.py`, `scripts/generate_qualitative_figures.py`, and `scripts/generate_paper_qualitative_composites.py`. `docs/pipeline_usage.md` and `scripts/generate_fixed_selector_targets.py` are preserved for research history but contain superseded 50/100/200-budget or smoke-target workflows; do not use them for final results.
 
-Use Python 3.12 and create a virtual environment.
+## OneDrive research artifacts
 
-**Windows (PowerShell):**
+**Shared archive:** The link is available in the final report with viewing access to users in CUHK-Shenzhen.
 
-```powershell
-py -3.12 -m venv .venv
-.\.venv\Scripts\Activate.ps1
+```text
+DDA4220-Microaneurysm/
+├── checkpoints/
+├── data/
+├── figures/
+└── outputs/
 ```
 
-**macOS / Linux:**
+| OneDrive folder | Contents | Local placement / workflows enabled |
+| --- | --- | --- |
+| `checkpoints/` | Final coarse, Patch U-Net, V0, V4b, OOF model pairs, and selector histories. | Restore to exact `outputs/...` paths in [the artifact manifest](docs/report/artifact_backup_manifest.md). Needed for GPU inference, selector scoring, and qualitative reconstruction. |
+| `data/` | Licensed raw DDR/IDRiD images and masks, plus permitted provenance. | Restore under ignored `data/raw/` following [the data guide](docs/data.md). Needed for preprocessing and GPU inference; never commit. |
+| `figures/` | Publication PDFs/PNGs, qualitative composites, and tables where available. | Small tracked README copies live in `docs/assets/`; archive the complete output set here. |
+| `outputs/` | Frozen DDR/IDRiD summaries, runtime records, OOF features/benefits, FOV outputs, and optional caches. | Restore to ignored `outputs/`; full prediction caches belong under ignored `predictions/`. Required for figure regeneration and cached analyses. |
+
+The [artifact backup manifest](docs/report/artifact_backup_manifest.md) is authoritative for exact relative paths, availability, priorities, missing OOF Patch U-Net artifacts, and recovery commands. It does **not** assert that every archive item has already been uploaded.
+
+## Reproduction guide
+
+These commands are checked against current script interfaces. They reuse saved artifacts; do not retrain, tune thresholds, or change the frozen protocol for final reporting.
+
+### Environment and data
 
 ```bash
-python3.12 -m venv .venv
-source .venv/bin/activate
-```
-
-Install project dependencies:
-
-```bash
+python -m venv .venv
+# Windows PowerShell: .\.venv\Scripts\Activate.ps1
+# macOS/Linux: source .venv/bin/activate
+python -m pip install --upgrade pip
 python -m pip install -e ".[dev]"
 ```
 
-Install PyTorch separately according to your computing platform.
+Install the platform-appropriate PyTorch build separately. Restore raw data to `data/raw/`, checkpoints/results to the manifest's repository-relative paths, then validate layout without regenerating split manifests:
 
-See [the data guide](docs/data.md) for dataset loading, training augmentation,
-FOV filtering, and local coordinate/patch caching. Interface conventions are
-documented in [docs/interfaces.md](docs/interfaces.md).
-For baseline two-stage inference, evaluation, experiment sweeps, checkpoint
-contracts, and output interpretation, see the
-[pipeline integration guide](docs/pipeline_usage.md).
+```bash
+python -m src.data_processing.validation
+```
 
-Historical development commands in `docs/pipeline_usage.md` using budgets
-50/100/200, and `scripts/generate_fixed_selector_targets.py`, are retained for
-research provenance only. They are superseded by the frozen final protocol and
-must not be used to reproduce or extend final reported results.
+### GPU inference / frozen evaluation
 
-## Collaboration
+GPU inference requires the raw data and four frozen checkpoints. This setup-only cache command performs no inference:
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for branch workflows, file organization, and instructions for sharing trained models.
+```bash
+python scripts/cache_baseline_predictions.py \
+  --coarse-checkpoint outputs/coarse_unet/final_checkpoints/best_dice.pt \
+  --patch-checkpoint outputs/patch_unet/best.pt \
+  --dataset-root data/raw --dataset ddr --split test \
+  --output-dir predictions/ddr_test_final_frozen --device cuda \
+  --patch-size 256 --stride 128 --estimate-only
+```
 
-Model checkpoints are shared through OneDrive rather than committed to GitHub.
+For frozen cached evaluation after validated cache records are available:
+
+```bash
+python scripts/compare_cached_selectors.py \
+  --cache-dir predictions/ddr_test_final_frozen \
+  --output-dir outputs/ddr_test_frozen_reproduction \
+  --patch-size 256 --budgets 5 10 25 --fusion-alphas 0.5 \
+  --threshold 0.5 --overlap-weight uniform \
+  --selectors random probability uncertainty learned hybrid \
+  --selector-checkpoint outputs/selector/expanded_variants/v4b/seed_43/best.pt \
+  --hybrid-mlp-weight 0.75 --random-seeds 42 123 456 789 2026
+```
+
+Runtime is measured only by the DDR-only GPU script [`scripts/benchmark_frozen_selectors.py`](scripts/benchmark_frozen_selectors.py), which must be separately authorised. Do not infer deployment latency from cached analysis.
+
+### CPU-only figures and qualitative reconstruction
+
+Figure generation reads saved outputs; it does not run inference:
+
+```bash
+python scripts/generate_final_figures.py
+```
+
+Qualitative reconstruction requires selected cached records, original RGB images, and V0/V4b checkpoints:
+
+```bash
+python scripts/generate_qualitative_figures.py \
+  --ddr-cache predictions/ddr_test_final_frozen \
+  --idrid-cache predictions/idrid_test_frozen_cache \
+  --output-dir outputs/final_figures/qualitative
+
+python scripts/generate_paper_qualitative_composites.py
+```
+
+[`scripts/analyze_selector_fov.py`](scripts/analyze_selector_fov.py) and [`scripts/evaluate_fov_filtering.py`](scripts/evaluate_fov_filtering.py) are exploratory cached analyses, not frozen test evaluation.
+
+## Documentation and team contributions
+
+| Area | Owner | Primary references |
+| --- | --- | --- |
+| Coarse segmentation | Clementine | [interfaces](docs/interfaces.md), [final DDR results](docs/final_evaluation_results.md) |
+| Patch refinement | Melinda | [data/patch conventions](docs/data.md), [final DDR results](docs/final_evaluation_results.md) |
+| Learned selector and qualitative/FOV analysis | Catherine | [MLP development](docs/mlp_selector_experiments.md), [paper notes](docs/report/learned_selector_paper_notes.md), [FOV analysis](docs/experiments/fov_selection_analysis.md) |
+| Data preparation, integration, frozen evaluation | Kaylinn | [data guide](docs/data.md), [frozen protocol](docs/frozen_test_protocol.md), [external IDRiD evaluation](docs/external_idrid_evaluation.md) |
+
+
+## Citation and archival note
+
+This repository is a DDA4220 course project. Model checkpoints, raw data, full prediction caches, and generated-output archives are intentionally Git-ignored. The tracked source, split manifests, selected documentation assets, and OneDrive artifact manifest provide the portable project record; the team archive provides the complete reproducibility package.
