@@ -33,6 +33,8 @@ environment_backup.tar.gz
 .pytest-tmp/
 .pytest-tmp-*/
 .pytest_cache/
+.pytest-temp/
+*.pyc
 
 # Local configuration and secrets
 .env.*
