@@ -7,6 +7,7 @@ not parse narrative documentation or run model inference.
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -45,10 +46,19 @@ def test_rows(dataset="ddr"):
     v4.loc[v4.selector == "learned", "selector"] = "v4b"
     frames = [v0, v4]
     d = pd.concat(frames, ignore_index=True)
-    # Average random seeds; deterministic duplicate rows collapse identically.
+    # The five random runs are independent seeds.  The other rows are single
+    # frozen runs, so this also leaves their saved pooled metrics untouched.
     keys = ["selector", "requested_budget"]
     numeric = d.select_dtypes(include="number").columns.tolist()
-    return d.groupby(keys, as_index=False)[numeric].mean()
+    result = d.groupby(keys, as_index=False)[numeric].mean()
+    expected = {m for m in ["random", "probability", "uncertainty", "v0", "v4b", "hybrid"]}
+    found = set(result.selector)
+    if found != expected:
+        raise ValueError(f"Unexpected frozen selectors after aggregation: {found}")
+    counts = result.groupby(keys).size()
+    if not (counts == 1).all() or set(result.requested_budget) != {5, 10, 25}:
+        raise ValueError("Each selector/budget quality result must occur exactly once after aggregation")
+    return result
 
 def baseline_rows(dataset="ddr"):
     path = "outputs/ddr_test_frozen_baselines_corrected/summary.json" if dataset == "ddr" else "outputs/idrid_test_frozen_baselines/summary.json"
@@ -131,31 +141,64 @@ def plot_froc(d, base):
     ax.set(xlabel="False positives / image", ylabel="Lesion sensitivity"); ax.grid(alpha=.25)
     ax.legend(frameon=False, ncol=2); save(fig, "main_heldout_froc")
 
-def plot_runtime(d):
-    r = csv("outputs/ddr_test_frozen_runtime_v2/runtime_summary.csv")
+def runtime_rows():
+    """Aggregate timing seeds and map only benchmarked configuration IDs."""
+    raw = csv("outputs/ddr_test_frozen_runtime_v2/runtime_summary.csv")
+    metadata = {
+        "coarse": ("coarse", 0), "exhaustive": ("exhaustive", 0),
+        "probability": ("probability", None), "random": ("random", None),
+        "uncertainty": ("uncertainty", None), "v0": ("v0", None),
+        "v4b": ("v4b", None), "hybrid_w0.75": ("hybrid", None),
+    }
+    if set(raw.configuration) != set(metadata):
+        raise ValueError(f"Unexpected runtime configuration metadata: {sorted(set(raw.configuration))}")
+    r = raw.copy()
+    r["selector"] = r.configuration.map(lambda x: metadata[x][0])
+    r["requested_budget"] = [metadata[c][1] if metadata[c][1] is not None else int(b)
+                             for c, b in zip(r.configuration, r.budget)]
+    numeric = r.select_dtypes(include="number").columns.tolist()
+    r = r.groupby(["selector", "requested_budget"], as_index=False)[numeric].mean()
+    expected = {(m, k) for m in ["random", "probability", "uncertainty", "v0", "v4b", "hybrid"] for k in [5, 10, 25]}
+    expected |= {("coarse", 0), ("exhaustive", 0)}
+    actual = set(zip(r.selector, r.requested_budget))
+    if actual != expected or r.duplicated(["selector", "requested_budget"]).any():
+        raise ValueError("Each expected runtime configuration must occur exactly once after aggregation")
+    return r
+
+def plot_runtime(d, base):
+    r = runtime_rows()
     fig, ax = plt.subplots(figsize=(6.7, 3.8))
-    for m, z in r.groupby("configuration"):
-        base = m.split("_")[0]
-        ax.plot(z.budget.astype(str), z.mean_seconds, "o", color=PALETTE.get(base, "#555555"), label=m.replace("_", " "))
+    for m, z in r.groupby("selector", sort=False):
+        ax.plot(z.requested_budget.astype(str), z.mean_seconds, "o", color=PALETTE[m], label=LABEL[m])
     ax.set(yscale="log", ylabel="End-to-end latency (s/image)", xlabel="Method and patch budget")
     ax.tick_params(axis="x", rotation=45); ax.grid(axis="y", alpha=.25); ax.legend(frameon=False, ncol=2); save(fig, "main_runtime_vs_budget")
-    # Merge runtime labels with results where exact frozen configuration is available.
-    rd = r.rename(columns={"configuration":"runtime_configuration"}).copy()
-    mapping = {"probability":"probability", "uncertainty":"uncertainty", "random":"random", "learned":"v0", "hybrid_w0.75":"hybrid"}
-    points=[]
-    for _, x in rd.iterrows():
-        key=mapping.get(x.runtime_configuration)
-        if key and str(x.budget).isdigit():
-            q=d[(d.selector==key)&(d.requested_budget==int(x.budget))]
-            if len(q): points.append((key,int(x.budget),x.mean_seconds,q.dice.iloc[0]))
+    # Join only on the explicit frozen benchmark metadata, never on a prefix.
+    quality = d[["selector", "requested_budget", "dice"]]
+    points = r.merge(quality, on=["selector", "requested_budget"], how="inner", validate="one_to_one")
+    if len(points) != 18:
+        raise ValueError(f"Expected 18 selective quality/runtime points, got {len(points)}")
     fig, ax=plt.subplots(figsize=(6.2,4.0))
-    for m,k,t,di in points: ax.scatter(t,di,color=PALETTE[m],s=48); ax.annotate(f"{LABEL[m]}, K={k}",(t,di),xytext=(4,3),textcoords="offset points",fontsize=7)
+    markers={5:"o",10:"s",25:"^"}
+    for m, z in points.groupby("selector", sort=False):
+        for _, row in z.iterrows():
+            ax.scatter(row.mean_seconds,row.dice,color=PALETTE[m],marker=markers[row.requested_budget],s=50,edgecolor="white",linewidth=.45)
+    # Baseline quality is measured in the corrected saved reference summaries.
+    references=[("uniform_a0", "coarse", "Coarse-only"), ("uniform_a0.5", "exhaustive", "Exhaustive fusion")]
+    for config, key, label in references:
+        timing=r[(r.selector==key)&(r.requested_budget==0)].iloc[0]
+        q=base[base.configuration==config].iloc[0]
+        ax.scatter(timing.mean_seconds,q.dice,color=PALETTE[key],marker="D",s=58,edgecolor="white",linewidth=.45,label=label,zorder=4)
+        ax.annotate(label,(timing.mean_seconds,q.dice),xytext=(4,4),textcoords="offset points",fontsize=7)
+    method_handles=[plt.Line2D([],[],marker="o",linestyle="",color=PALETTE[m],label=LABEL[m]) for m in ["random","probability","uncertainty","v0","v4b","hybrid"]]
+    budget_handles=[plt.Line2D([],[],marker=marker,linestyle="",color="#444444",label=f"K={k}") for k,marker in markers.items()]
+    first=ax.legend(handles=method_handles,title="Method",frameon=False,ncol=3,loc="lower center",bbox_to_anchor=(.52,.05),fontsize=7,title_fontsize=8)
+    ax.add_artist(first); ax.legend(handles=budget_handles,title="Budget",frameon=False,loc="upper left",fontsize=7,title_fontsize=8)
     ax.set(xscale="log",xlabel="End-to-end latency (s/image; log scale)",ylabel="Pooled Dice"); ax.grid(alpha=.25); save(fig,"main_quality_runtime_tradeoff")
     # Candidate scaling (only methods with retained timing rows).
-    z=r[r.configuration.str.contains("uncertainty|learned|hybrid", regex=True)].copy()
+    z=r[r.selector.isin(["uncertainty","v0","v4b","hybrid"])].copy()
     fig,ax=plt.subplots(figsize=(6.2,3.8))
-    for m,g in z.groupby("configuration"):
-        ax.plot(g.mean_selected_patches,g.mean_seconds,"o-",label=m.replace("_"," "))
+    for m,g in z.groupby("selector"):
+        ax.plot(g.mean_selected_patches,g.mean_seconds,"o-",label=LABEL[m],color=PALETTE[m])
     ax.set(xlabel="Selected candidate patches / image",ylabel="End-to-end latency (s/image)",yscale="log"); ax.grid(alpha=.25); ax.legend(frameon=False); save(fig,"appendix_candidate_count_latency",True)
 
 def plot_ablations():
@@ -201,9 +244,89 @@ def plot_mlp_development_summary():
     ax.set(xlabel="Selector variant",ylabel="OOF standalone benefit@K (mean/image)")
     ax.grid(axis="y",alpha=.25); ax.legend(frameon=False,ncol=3); save(fig,"main_mlp_ablation_summary")
 
+def plot_oracle_reference():
+    """Saved validation-only, non-deployable oracle diagnostic."""
+    path = ROOT / "outputs/oracle_alpha1_results/oracle_budget.csv"
+    if not path.exists():
+        print(f"Missing oracle source artifact: {path}")
+        return
+    z = pd.read_csv(path).sort_values("requested_budget")
+    fig, ax = plt.subplots(figsize=(5.8, 3.5))
+    ax.plot(z.requested_budget, z.dice, "o-", color="#7A3E9D", label="Standalone-benefit oracle")
+    ax.set(xlabel="Patch budget K (patches/image)", ylabel="Pooled Dice", xticks=[0, 5, 10, 25])
+    ax.grid(axis="y", alpha=.25); ax.legend(frameon=False)
+    save(fig, "appendix_oracle_dice_vs_budget", True)
+
+def plot_pipeline_architecture():
+    """Vector PDF counterpart of the tracked pipeline SVG for Overleaf."""
+    from matplotlib.patches import FancyBboxPatch, FancyArrowPatch
+    labels = [("Fundus RGB", "native resolution", "#dbeafe"), ("Coarse U-Net", "1024 × 1024", "#e0f2fe"),
+              ("Candidate grid", "256 × 256; stride 128\ncoarse probability map", "#ecfdf5"),
+              ("Patch selector", "random · probability · uncertainty\nV0 · V4b · hybrid → top K", "#fef3c7"),
+              ("Patch U-Net", "selected patches", "#fce7f3"), ("Fuse", "α = 0.5", "#ede9fe")]
+    fig, ax = plt.subplots(figsize=(10.0, 2.7)); ax.set(xlim=(0, 12), ylim=(0, 3)); ax.axis("off")
+    xs = [0.25, 2.2, 4.15, 6.25, 8.55, 10.55]; widths = [1.35, 1.45, 1.65, 1.85, 1.35, 1.0]
+    for x, width, (title, detail, color) in zip(xs, widths, labels):
+        ax.add_patch(FancyBboxPatch((x, .95), width, 1.1, boxstyle="round,pad=.06,rounding_size=.12", facecolor=color, edgecolor="#506782", linewidth=1.2))
+        ax.text(x+width/2, 1.62, title, ha="center", va="center", fontsize=9, fontweight="bold")
+        ax.text(x+width/2, 1.28, detail, ha="center", va="center", fontsize=6.8)
+    for x, width, next_x in zip(xs[:-1], widths[:-1], xs[1:]):
+        ax.add_patch(FancyArrowPatch((x+width, 1.5), (next_x, 1.5), arrowstyle="-|>", mutation_scale=11, color="#506782", linewidth=1.3))
+    ax.text(6, .33, "Uniformly average overlapping selected patch probabilities; retain coarse probability outside their union; threshold final probability at 0.5.", ha="center", fontsize=7)
+    save(fig, "pipeline_architecture")
+
+def overleaf_bundle():
+    """Curate paper-ready PDFs without altering the saved numerical artifacts."""
+    bundle = ROOT / "outputs" / "overleaf_figures"
+    main, appendix = bundle / "main", bundle / "appendix"
+    main.mkdir(parents=True, exist_ok=True); appendix.mkdir(parents=True, exist_ok=True)
+    main_files = ["pipeline_architecture", "main_mlp_ablation_summary", "main_cross_dataset_dice", "main_heldout_froc",
+                  "main_quality_runtime_tradeoff"]
+    appendix_files = ["appendix_oracle_dice_vs_budget", "appendix_fov_background_selection_rates"]
+    for stem in main_files:
+        shutil.copy2(OUT / f"{stem}.pdf", main / f"{stem}.pdf")
+    for stem in appendix_files:
+        shutil.copy2(APP / f"{stem}.pdf", appendix / f"{stem}.pdf")
+    for stem in ["main_qualitative_segmentation_comparison", "main_qualitative_patch_selection"]:
+        source = OUT / "main" / f"{stem}.pdf"
+        if source.exists(): shutil.copy2(source, main / f"{stem}.pdf")
+        else: print(f"Missing qualitative source artifact: {source}")
+    index = """# Overleaf figure index
+
+All files are paper-ready vector PDFs. PNG companions (300 DPI) remain in `outputs/final_figures/` and tracked README copies in `docs/assets/`.
+
+## Main
+
+| Filename | Recommended section | LaTeX | Caption |
+|---|---|---|---|
+| `pipeline_architecture.pdf` | Methods | `\\includegraphics[width=\\linewidth]{pipeline_architecture}` | Coarse-to-selective-refinement pipeline; the selector ranks coarse-derived candidate patches before patch inference and fusion. |
+| `main_mlp_ablation_summary.pdf` | Selector development | `\\includegraphics[width=\\linewidth]{main_mlp_ablation_summary}` | OOF standalone-benefit ranking by selector variant and K; this is development evidence, not downstream segmentation quality. |
+| `main_cross_dataset_dice.pdf` | Results | `\\includegraphics[width=\\linewidth]{main_cross_dataset_dice}` | DDR held-out and external IDRiD pooled Dice shown separately, with coarse-only and exhaustive-fusion references. |
+| `main_heldout_froc.pdf` | Results | `\\includegraphics[width=0.82\\linewidth]{main_heldout_froc}` | DDR FROC: reference traces are threshold sweeps; selective methods are fixed-threshold operating points. |
+| `main_quality_runtime_tradeoff.pdf` | Efficiency | `\\includegraphics[width=0.82\\linewidth]{main_quality_runtime_tradeoff}` | DDR pooled Dice against measured end-to-end latency; colours encode methods and markers encode K. |
+| `main_qualitative_segmentation_comparison.pdf` | Qualitative results | `\\includegraphics[width=\\linewidth]{main_qualitative_segmentation_comparison}` | Purposively selected frozen-cache crops. Green/red/blue are one-to-one lesion-matched TP/FP/FN components; display-only dilation does not change predictions or metrics. |
+| `main_qualitative_patch_selection.pdf` | Qualitative results | `\\includegraphics[width=\\linewidth]{main_qualitative_patch_selection}` | Actual frozen K=5 patch selections. GT markers are display-dilated; genuine background selections and zero-FOV counts are retained. |
+
+## Appendix
+
+| Filename | Recommended section | LaTeX | Caption |
+|---|---|---|---|
+| `appendix_oracle_dice_vs_budget.pdf` | Oracle diagnostic | `\\includegraphics[width=0.72\\linewidth]{appendix_oracle_dice_vs_budget}` | Validation-only standalone-benefit oracle performance. It uses ground truth and is non-deployable. |
+| `appendix_fov_background_selection_rates.pdf` | Exploratory FOV analysis | `\\includegraphics[width=\\linewidth]{appendix_fov_background_selection_rates}` | Fraction of selected patches with zero diagnostic FOV. This frozen-cache audit is descriptive, not a latency measurement. |
+"""
+    (bundle / "FIGURE_INDEX.md").write_text(index, encoding="utf-8")
+
+def update_readme_assets():
+    """Refresh the small tracked README copies from the regenerated exports."""
+    assets = ROOT / "docs" / "assets"
+    for source, destination in [(OUT / "main_quality_runtime_tradeoff", "ddr_quality_runtime_tradeoff"),
+                                (OUT / "main_cross_dataset_dice", "cross_dataset_dice")]:
+        for suffix in (".pdf", ".png"):
+            shutil.copy2(source.with_suffix(suffix), assets / f"{destination}{suffix}")
+
 def qualitative_inventory():
     """Record which requested qualitative assets can be made without inference."""
-    lines=["# Qualitative figure source inventory","","No prediction cache or saved full-resolution prediction masks is present in the repository. The frozen archives retain per-image confusion counts, metrics and selected indices, but not thresholded masks or probability maps. Therefore TP/FP/FN overlays cannot be reconstructed without rerunning inference, which this workflow deliberately does not do.","","## Candidate examples from saved per-image metrics","", "| Dataset | Intended role | Selected image/method/budget | Available evidence |", "|---|---|---|---|"]
+    lines=["# Qualitative figure source inventory","","The required frozen prediction-cache records are available for the curated composites. They are reconstructed display-only from saved coarse and per-patch probabilities; no inference, threshold tuning, or selection changes are performed.","","## Candidate examples from saved per-image metrics","", "| Dataset | Intended role | Selected image/method/budget | Available evidence |", "|---|---|---|---|"]
     for dataset, directory in [("DDR","outputs/ddr_test_frozen_v4b_hybrid/intermediate/images"),("IDRiD","outputs/idrid_test_frozen_v4b_hybrid/intermediate/images")]:
         records=[]
         for path in (ROOT/directory).glob("*.json"):
@@ -213,7 +336,7 @@ def qualitative_inventory():
             d=d[(d.selector.isin(["learned","hybrid"]))&(d.requested_budget==5)]
             for label,row in [("Good Dice",d.loc[d.dice.idxmax()]),("Low Dice / failure",d.loc[d.dice.idxmin()]),("High FP",d.loc[d.false_positives_per_image.idxmax()])]:
                 lines.append(f"| {dataset} | {label} | {row.image_id}; {row.selector}; K=5 | Dice={row.dice:.3f}, sensitivity={row.sensitivity:.3f}, lesion sensitivity={row.lesion_sensitivity:.3f}, FP/image={row.false_positives_per_image:.1f} |")
-    lines += ["", "To create the requested four-panel qualitative figures later, retain the original prediction cache (coarse, patch and per-patch probabilities) or export thresholded masks for the selected examples. Then rerun only a visualization script; do not change models, thresholds, or selected patches."]
+    lines += ["", "The compact paper composites use the records for DDR `20170506085734414`, `007-4850-300`, `007-3873-200`, `20170517104426637`, and IDRiD `IDRiD_63`. Other cases require their corresponding frozen cache records; no missing source artifact blocks the requested exports."]
     (OUT/"qualitative_figure_inventory.md").write_text("\n".join(lines)+"\n",encoding="utf-8")
 
 def plot_diagnosis(base):
@@ -275,7 +398,7 @@ def tables(d, base, idrid=None, idrid_base=None):
     TAB.mkdir(parents=True,exist_ok=True)
     main=d[d.selector.isin(["random","probability","uncertainty","v0","v4b","hybrid"])][["selector","requested_budget","dice","precision","sensitivity","lesion_sensitivity","false_positives_per_image"]].copy()
     main["selector"]=main.selector.map(LABEL); main=main.rename(columns={"selector":"Method","requested_budget":"K","dice":"Dice (pooled)","precision":"Precision (pooled)","sensitivity":"Recall (pooled)","lesion_sensitivity":"Lesion sensitivity","false_positives_per_image":"FP/image"})
-    runtime=csv("outputs/ddr_test_frozen_runtime_v2/runtime_summary.csv")
+    runtime=runtime_rows()
     ablation=csv("outputs/selector/expanded_variant_analysis/variant_seed_aggregate.csv")
     ranking=csv("outputs/selector/combined_shift_v0_v4/ranking_summary_corrected.csv")
     settings=pd.DataFrame([["Dataset split","DDR: 383 train / 149 validation / 225 held-out test"],["Patches","256×256 native; stride 128"],["Budgets","K=5, 10, 25"],["Fusion / threshold","uniform, α=0.5 / 0.5"],["Primary hybrid","V4b seed 43 + uncertainty, weight 0.75"]],columns=["Setting","Frozen value"])
@@ -326,7 +449,7 @@ Quantitative figures are regenerated by `python scripts/generate_final_figures.p
 | `main_heldout_froc` | corrected baseline FROC CSV and frozen selector CSVs | Baselines are curves; selective methods are fixed-threshold operating points, not curves. |
 | `main_runtime_vs_budget` | uncached frozen runtime CSV | End-to-end measured runtime; hardware/run conditions are those stored in the benchmark output. |
 | `main_quality_runtime_tradeoff` | runtime CSV plus frozen selector CSVs | Quality--runtime relationship; V4b/hybrid overhead is included where timing is available. |
-| `main/main_qualitative_segmentation_comparison` | five frozen cached prediction records; no new inference | Purposefully selected DDR and external-IDRiD crops illustrating a V4b-only hit, a high-FP failure, and refinement degradation. Colours show lesion-matched TP (green), FP (red), and FN (blue); 7x7 dilation is display-only. These cases are illustrative, not aggregate estimates. |
+| `main/main_qualitative_segmentation_comparison` | five frozen cached prediction records; no new inference | Purposefully selected DDR and external-IDRiD crops illustrating TP preservation, a high-FP failure, and refinement degradation. Colours show lesion-matched TP (green), FP (red), and FN (blue); 7x7 dilation is display-only. These cases are illustrative, not aggregate estimates. |
 | `main/main_qualitative_patch_selection` | four frozen selector rankings reconstructed at K=5 | Actual frozen K=5 rectangles for two purposively selected DDR images. Zero-FOV counts use a diagnostic RGB FOV mask; genuine background selections are retained and not relocated. |
 
 ## Appendix/supporting figures
@@ -342,6 +465,6 @@ The appendix contains the candidate-count latency, OOF feature ablation, OOF-to-
 def main():
     style(); d=test_rows(); base=baseline_rows(); idrid=test_rows("idrid"); idrid_base=baseline_rows("idrid")
     plot_budget_metrics(d,base); plot_froc(d,base); plot_external_quantitative(idrid,idrid_base); plot_cross_dataset(d,base,idrid,idrid_base)
-    plot_runtime(d); plot_ablations(); plot_mlp_development_summary(); plot_diagnosis(base); plot_empty_image_fp(d,base); plot_fov_exploration(); qualitative_inventory(); tables(d,base,idrid,idrid_base); manifest()
+    plot_runtime(d,base); plot_ablations(); plot_mlp_development_summary(); plot_oracle_reference(); plot_pipeline_architecture(); plot_diagnosis(base); plot_empty_image_fp(d,base); plot_fov_exploration(); qualitative_inventory(); tables(d,base,idrid,idrid_base); manifest(); update_readme_assets(); overleaf_bundle()
     print(f"Wrote figures to {OUT} and tables to {TAB}")
 if __name__ == "__main__": main()

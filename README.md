@@ -110,11 +110,15 @@ All rows use `alpha=0.5` and threshold `0.5`; random is the mean of five frozen 
 
 The following purposively selected examples illustrate observed behaviours; they are not representative estimates of aggregate performance. Green/red/blue marks lesion-level one-to-one matched TP / FP / FN components. A 7 × 7 display-only dilation improves visibility of microscopic lesions; it does not alter predictions or metrics.
 
-![Qualitative segmentation comparison: V4b-only hit, high-FP failure, and external degradation](docs/assets/qualitative_segmentation_comparison.png)
+![Qualitative segmentation comparison: TP preservation, high-FP failure, and external degradation](docs/assets/qualitative_segmentation_comparison.png)
+
+Suggested paper caption: Purposively selected frozen-cache crops: DDR `20170506085734414` illustrates TP preservation, DDR `007-4850-300` a high-FP failure, and IDRiD `IDRiD_63` refinement degradation. TP/FP/FN are one-to-one lesion matches; display-only 7x7 dilation does not alter predictions or metrics.
 
 [*PDF version*](docs/assets/qualitative_segmentation_comparison.pdf) · DDR `20170506085734414` contains a V4b-preserved hit; DDR `007-4850-300` illustrates a high-FP failure; IDRiD `IDRiD_63` illustrates refinement degradation.
 
 ![Actual frozen K=5 patch selections](docs/assets/qualitative_patch_selection.png)
+
+Suggested paper caption: Actual frozen K=5 uncertainty, V0, V4b, and hybrid candidate boundaries. GT markers are display-dilated for readability; genuine background selections and diagnostic-RGB zero-FOV counts are retained rather than corrected.
 
 [*PDF version*](docs/assets/qualitative_patch_selection.pdf) · DDR `007-3873-200` and `20170517104426637` show actual uncertainty, V0, V4b, and hybrid candidate boundaries. Genuine background selections are retained; zero-FOV counts use the diagnostic RGB FOV mask rather than changing rankings.
 
