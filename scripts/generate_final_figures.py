@@ -230,6 +230,47 @@ def plot_empty_image_fp(d, base):
     if len(b): ax.axhline(b.empty_image_false_positives.iloc[0]/b.empty_images.iloc[0], color=PALETTE["coarse"],ls="--",label="Coarse-only")
     ax.set(xlabel="Patch budget K (patches/image)",ylabel="FP / lesion-free image",xticks=[5,10,25]); ax.grid(axis="y",alpha=.25); ax.legend(frameon=False,ncol=2); save(fig,"appendix_false_positives_lesion_free_test",True)
 
+def plot_fov_exploration():
+    """Post-hoc audit/validation figures; deliberately appendix-only."""
+    audit_paths=[ROOT/"outputs/fov_audit/ddr/fov_aggregate.csv",ROOT/"outputs/fov_audit/idrid/fov_aggregate.csv"]
+    validation=ROOT/"outputs/exploratory_fov_filtering/ddr_valid/fov_filtering_summary.csv"
+    if not all(x.exists() for x in audit_paths) or not validation.exists(): return
+    audit=pd.concat([pd.read_csv(x) for x in audit_paths],ignore_index=True)
+    methods=["uncertainty","v0","v4b","hybrid"]
+    fig,axs=plt.subplots(1,2,figsize=(10,3.6),sharey=True)
+    for ax,(dataset,title) in zip(axs,[("ddr","DDR held-out test (n=225)"),("idrid","IDRiD external test (n=27)")]):
+        for method in methods:
+            z=audit[(audit.dataset==dataset)&(audit.method==method)].sort_values("budget")
+            ax.plot(z.budget,100*z.zero_fov_fraction,"o-",color=PALETTE[method],label=LABEL[method])
+        ax.set(title=title,xlabel="K",xticks=[5,10,25]); ax.grid(axis="y",alpha=.25)
+    axs[0].set_ylabel("Selected patches with 0% FOV (%)"); axs[1].legend(frameon=False); save(fig,"appendix_fov_background_selection_rates",True)
+    raw=pd.read_csv(validation); numeric=raw.select_dtypes(include="number").columns.tolist(); key=["method","variant","budget"]
+    val=raw.groupby(key,as_index=False)[numeric].mean() # averages random seeds only; deterministic rows unchanged
+    val=val[val.method.isin(["v0","v4b","hybrid"])]
+    variants=["original","fov_1","fov_10","fov_skip","benefit_gate"]
+    fig,axs=plt.subplots(1,2,figsize=(10,3.7))
+    for method in ["v0","v4b","hybrid"]:
+        for variant in variants:
+            z=val[(val.method==method)&(val.variant==variant)].sort_values("budget")
+            if len(z): axs[0].plot(z.budget,z.dice,marker="o",ms=3,color=PALETTE[method],ls={"original":"-","fov_1":"--","fov_10":":","fov_skip":"-.","benefit_gate":(0,(3,1,1,1))}[variant],label=f"{method}: {variant}")
+            if len(z): axs[1].plot(z.budget,z.mean_actual_patches,marker="o",ms=3,color=PALETTE[method],ls={"original":"-","fov_1":"--","fov_10":":","fov_skip":"-.","benefit_gate":(0,(3,1,1,1))}[variant])
+    axs[0].set(xlabel="K",ylabel="Pooled Dice",xticks=[5,10,25]); axs[1].set(xlabel="K",ylabel="Actual cached patches / image",xticks=[5,10,25])
+    for ax in axs: ax.grid(axis="y",alpha=.25)
+    axs[0].legend(fontsize=5.8,ncol=2,frameon=False); save(fig,"appendix_fov_filtering_vs_original_dice",True)
+    original=val[val.variant=="original"].set_index(["method","budget"])["mean_actual_patches"]
+    points=[]
+    for _,row in val[val.variant.isin(["fov_skip","benefit_gate"])].iterrows():
+        points.append({**row,"patch_savings":original.loc[row.method,row.budget]-row.mean_actual_patches})
+    points=pd.DataFrame(points)
+    fig,ax=plt.subplots(figsize=(6.5,3.7))
+    for (method,variant),z in points.groupby(["method","variant"]):
+        ax.plot(z.budget,z.patch_savings,marker="o",color=PALETTE[method],ls="-." if variant=="fov_skip" else "--",label=f"{method}: {variant}")
+    ax.set(xlabel="K",ylabel="Cached patches avoided / image",xticks=[5,10,25]); ax.grid(axis="y",alpha=.25); ax.legend(frameon=False,ncol=2); save(fig,"appendix_fov_filtering_patch_savings",True)
+    fig,ax=plt.subplots(figsize=(6.0,4.0))
+    for (method,variant),z in val.groupby(["method","variant"]):
+        ax.scatter(z.mean_actual_patches,z.dice,s=38,color=PALETTE[method],marker={"original":"o","fov_1":"s","fov_10":"^","fov_skip":"D","benefit_gate":"P"}[variant],label=f"{method}: {variant}")
+    ax.set(xlabel="Actual cached patches / image",ylabel="Pooled Dice"); ax.grid(alpha=.25); ax.legend(fontsize=5.8,ncol=2,frameon=False); save(fig,"appendix_fov_dice_vs_actual_patches",True)
+
 def tables(d, base, idrid=None, idrid_base=None):
     TAB.mkdir(parents=True,exist_ok=True)
     main=d[d.selector.isin(["random","probability","uncertainty","v0","v4b","hybrid"])][["selector","requested_budget","dice","precision","sensitivity","lesion_sensitivity","false_positives_per_image"]].copy()
@@ -250,6 +291,13 @@ def tables(d, base, idrid=None, idrid_base=None):
                 bases.append({"Dataset":name,"Method":method,"Dice":z.dice,"Lesion sensitivity":z.lesion_sensitivity,"FP/image":z.false_positives_per_image})
         all_tables["idrid_external_results"]=external
         all_tables["cross_dataset_baselines"]=pd.DataFrame(bases)
+    audit_paths=[ROOT/"outputs/fov_audit/ddr/fov_aggregate.csv",ROOT/"outputs/fov_audit/idrid/fov_aggregate.csv"]
+    if all(x.exists() for x in audit_paths):
+        all_tables["exploratory_fov_selection_audit"]=pd.concat([pd.read_csv(x) for x in audit_paths],ignore_index=True)
+    validation=ROOT/"outputs/exploratory_fov_filtering/ddr_valid"
+    if (validation/"fov_filtering_summary.csv").exists():
+        all_tables["exploratory_fov_filtering_ddr_valid"]=pd.read_csv(validation/"fov_filtering_summary.csv")
+        all_tables["exploratory_fov_filtering_paired_changes"]=pd.read_csv(validation/"fov_filtering_paired_changes.csv")
     for name, frame in all_tables.items():
         frame = frame.round(4)
         cols = list(frame.columns)
@@ -262,7 +310,7 @@ def tables(d, base, idrid=None, idrid_base=None):
 def manifest():
     text="""# Figure manifest
 
-All figures are regenerated by `python scripts/generate_final_figures.py` from saved CSV/JSON artifacts. PDF files are vector; PNG files are 300 DPI.
+Quantitative figures are regenerated by `python scripts/generate_final_figures.py` from saved CSV/JSON artifacts. The compact qualitative composites in `main/` are regenerated separately by `python scripts/generate_paper_qualitative_composites.py` from frozen caches. PDF files are vector; PNG files are 300 DPI.
 
 ## Main report (recommended)
 
@@ -278,16 +326,22 @@ All figures are regenerated by `python scripts/generate_final_figures.py` from s
 | `main_heldout_froc` | corrected baseline FROC CSV and frozen selector CSVs | Baselines are curves; selective methods are fixed-threshold operating points, not curves. |
 | `main_runtime_vs_budget` | uncached frozen runtime CSV | End-to-end measured runtime; hardware/run conditions are those stored in the benchmark output. |
 | `main_quality_runtime_tradeoff` | runtime CSV plus frozen selector CSVs | Quality--runtime relationship; V4b/hybrid overhead is included where timing is available. |
+| `main/main_qualitative_segmentation_comparison` | five frozen cached prediction records; no new inference | Purposefully selected DDR and external-IDRiD crops illustrating a V4b-only hit, a high-FP failure, and refinement degradation. Colours show lesion-matched TP (green), FP (red), and FN (blue); 7x7 dilation is display-only. These cases are illustrative, not aggregate estimates. |
+| `main/main_qualitative_patch_selection` | four frozen selector rankings reconstructed at K=5 | Actual frozen K=5 rectangles for two purposively selected DDR images. Zero-FOV counts use a diagnostic RGB FOV mask; genuine background selections are retained and not relocated. |
 
 ## Appendix/supporting figures
 
-The appendix contains the candidate-count latency, OOF feature ablation, OOF-to-DDR ranking gap, hybrid-weight ablation, lesion complementarity, and lesion-free test-image FP figures. `main_mlp_ablation_summary` is ranking evidence, not downstream quality. `qualitative_figure_inventory.md` documents why no TP/FP/FN overlays were fabricated: full-resolution prediction masks/cache records are unavailable. Paired-bootstrap figures are omitted because saved paired bootstrap arrays are unavailable.
+The appendix contains the candidate-count latency, OOF feature ablation, OOF-to-DDR ranking gap, hybrid-weight ablation, lesion complementarity, lesion-free test-image FP figures, and the explicitly exploratory FOV figures: `appendix_fov_background_selection_rates`, `appendix_fov_filtering_vs_original_dice`, `appendix_fov_filtering_patch_savings`, and `appendix_fov_dice_vs_actual_patches`. The FOV audit uses frozen DDR test and external IDRiD caches; the filtering ablation uses DDR validation only. Neither is part of the frozen final test evaluation, and cached patch counts are not latency measurements. `main_mlp_ablation_summary` is ranking evidence, not downstream quality. Qualitative panels are generated separately by `scripts/generate_qualitative_figures.py` after downloading only the listed frozen cache records; it verifies reconstruction against saved per-image metrics. Paired-bootstrap figures are omitted because saved paired bootstrap arrays are unavailable.
+
+## Qualitative panels
+
+`main/` contains the compact paper composites: `main_qualitative_segmentation_comparison` and `main_qualitative_patch_selection`. `qualitative/` contains the full-method detection comparisons, matched zooms, and additional K=5 selection-boundary maps for the appendix. Green/red/blue denote one-to-one lesion-matched TP, unmatched predicted FP, and unmatched ground-truth FN components. The displayed 7x7 lesion dilation is visualization-only. All qualitative cases are purposively selected to illustrate observed behaviours; they are not aggregate evidence or representative performance estimates.
 """
     (OUT/"figure_manifest.md").write_text(text,encoding="utf-8")
 
 def main():
     style(); d=test_rows(); base=baseline_rows(); idrid=test_rows("idrid"); idrid_base=baseline_rows("idrid")
     plot_budget_metrics(d,base); plot_froc(d,base); plot_external_quantitative(idrid,idrid_base); plot_cross_dataset(d,base,idrid,idrid_base)
-    plot_runtime(d); plot_ablations(); plot_mlp_development_summary(); plot_diagnosis(base); plot_empty_image_fp(d,base); qualitative_inventory(); tables(d,base,idrid,idrid_base); manifest()
+    plot_runtime(d); plot_ablations(); plot_mlp_development_summary(); plot_diagnosis(base); plot_empty_image_fp(d,base); plot_fov_exploration(); qualitative_inventory(); tables(d,base,idrid,idrid_base); manifest()
     print(f"Wrote figures to {OUT} and tables to {TAB}")
 if __name__ == "__main__": main()

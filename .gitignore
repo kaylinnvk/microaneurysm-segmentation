@@ -19,11 +19,15 @@
 
 # Training outputs and experiment artifacts
 /outputs/
+/predictions/
 /runs/
 /wandb/
 /lightning_logs/
 /mlruns/
 /tensorboard/
+
+# Local archival bundles (store in approved OneDrive archive, never Git)
+environment_backup.tar.gz
 
 # Pytest temporary files and caches
 .pytest-tmp/

@@ -235,6 +235,12 @@ one-image smoke output `outputs/selector/fixed_valid.npz` is only a software
 test and has no separate MLP training image group. Do not train or report the
 MLP from that one-image artifact.
 
+> **Historical smoke path only.** This helper and the later example that uses
+> 50/100/200 budgets are retained for research provenance. They are superseded
+> for final reporting by [the frozen test protocol](frozen_test_protocol.md)
+> (K=5/10/25); they must
+> not be used to tune or reproduce the frozen final evaluation.
+
 For the research workflow, run these steps on AIStation with CUDA, the
 complete repository, raw DDR data, and the dependencies installed. Use a
 persistent plan directory **beside** the repository, not inside it; the plan
@@ -312,8 +318,8 @@ alternative and must be reported separately.
 On AIStation, from the repository root and in the training Python environment:
 
 ```bash
-PLAN=/124040046/memberD_oof_20261202_corrected
-PY=/124040046/.venvs/dda4220/bin/python
+PLAN=/PATH/TO/memberD_oof_20261202_corrected
+PY=/PATH/TO/dda4220/bin/python
 "$PY" -c 'import numpy as np, torch; print(torch.from_numpy(np.zeros(1, dtype=np.float32))); assert torch.cuda.is_available()'
 "$PY" -m scripts.evaluate_selector \
   --coarse-checkpoint "$PLAN/runs/coarse/selector-validation/best_dice.pt" \
