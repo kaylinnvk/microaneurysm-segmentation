@@ -27,10 +27,11 @@ LABEL = {"random":"Random", "probability":"Probability", "uncertainty":"Uncertai
 def csv(path): return pd.read_csv(ROOT / path)
 def jload(path):
     with open(ROOT / path, encoding="utf-8") as f: return json.load(f)
-def save(fig, name, appendix=False):
+def save(fig, name, appendix=False, apply_tight_layout=True):
     dest = APP if appendix else OUT
     dest.mkdir(parents=True, exist_ok=True)
-    fig.tight_layout()
+    if apply_tight_layout:
+        fig.tight_layout()
     fig.savefig(dest / f"{name}.pdf", bbox_inches="tight")
     fig.savefig(dest / f"{name}.png", dpi=300, bbox_inches="tight")
     plt.close(fig)
@@ -188,12 +189,15 @@ def plot_runtime(d, base):
         timing=r[(r.selector==key)&(r.requested_budget==0)].iloc[0]
         q=base[base.configuration==config].iloc[0]
         ax.scatter(timing.mean_seconds,q.dice,color=PALETTE[key],marker="D",s=58,edgecolor="white",linewidth=.45,label=label,zorder=4)
-        ax.annotate(label,(timing.mean_seconds,q.dice),xytext=(4,4),textcoords="offset points",fontsize=7)
-    method_handles=[plt.Line2D([],[],marker="o",linestyle="",color=PALETTE[m],label=LABEL[m]) for m in ["random","probability","uncertainty","v0","v4b","hybrid"]]
+        offset, valign = ((4, -14), "top") if key == "exhaustive" else ((4, 4), "bottom")
+        ax.annotate(label,(timing.mean_seconds,q.dice),xytext=offset,textcoords="offset points",fontsize=7,va=valign)
+    method_labels={**LABEL, "hybrid":"Hybrid"}
+    method_handles=[plt.Line2D([],[],marker="o",linestyle="",color=PALETTE[m],label=method_labels[m]) for m in ["random","probability","uncertainty","v0","v4b","hybrid"]]
     budget_handles=[plt.Line2D([],[],marker=marker,linestyle="",color="#444444",label=f"K={k}") for k,marker in markers.items()]
-    first=ax.legend(handles=method_handles,title="Method",frameon=False,ncol=3,loc="lower center",bbox_to_anchor=(.52,.05),fontsize=7,title_fontsize=8)
-    ax.add_artist(first); ax.legend(handles=budget_handles,title="Budget",frameon=False,loc="upper left",fontsize=7,title_fontsize=8)
-    ax.set(xscale="log",xlabel="End-to-end latency (s/image; log scale)",ylabel="Pooled Dice"); ax.grid(alpha=.25); save(fig,"main_quality_runtime_tradeoff")
+    ax.legend(handles=budget_handles,title="Budget",frameon=False,loc="upper left",fontsize=7,title_fontsize=8)
+    fig.legend(handles=method_handles,title="Method",frameon=False,ncol=3,loc="lower center",bbox_to_anchor=(.5,.005),fontsize=7,title_fontsize=8)
+    fig.subplots_adjust(bottom=.26)
+    ax.set(xscale="log",xlabel="End-to-end latency (s/image; log scale)",ylabel="Pooled Dice"); ax.grid(alpha=.25); save(fig,"main_quality_runtime_tradeoff",apply_tight_layout=False)
     # Candidate scaling (only methods with retained timing rows).
     z=r[r.selector.isin(["uncertainty","v0","v4b","hybrid"])].copy()
     fig,ax=plt.subplots(figsize=(6.2,3.8))
@@ -319,8 +323,10 @@ All files are paper-ready vector PDFs. PNG companions (300 DPI) remain in `outpu
 def update_readme_assets():
     """Refresh the small tracked README copies from the regenerated exports."""
     assets = ROOT / "docs" / "assets"
-    for source, destination in [(OUT / "main_quality_runtime_tradeoff", "ddr_quality_runtime_tradeoff"),
-                                (OUT / "main_cross_dataset_dice", "cross_dataset_dice")]:
+    for source, destination in [(OUT / "pipeline_architecture", "pipeline_architecture"),
+                                (OUT / "main_heldout_dice_vs_budget", "ddr_dice_vs_budget"),
+                                (OUT / "main_cross_dataset_dice", "cross_dataset_dice"),
+                                (OUT / "main_quality_runtime_tradeoff", "ddr_quality_runtime_tradeoff")]:
         for suffix in (".pdf", ".png"):
             shutil.copy2(source.with_suffix(suffix), assets / f"{destination}{suffix}")
 
