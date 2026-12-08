@@ -178,7 +178,7 @@ def plot_runtime(d, base):
     points = r.merge(quality, on=["selector", "requested_budget"], how="inner", validate="one_to_one")
     if len(points) != 18:
         raise ValueError(f"Expected 18 selective quality/runtime points, got {len(points)}")
-    fig, ax=plt.subplots(figsize=(6.2,4.0))
+    fig, ax=plt.subplots(figsize=(6.4,4.7))
     markers={5:"o",10:"s",25:"^"}
     for m, z in points.groupby("selector", sort=False):
         for _, row in z.iterrows():
@@ -194,9 +194,11 @@ def plot_runtime(d, base):
     method_labels={**LABEL, "hybrid":"Hybrid"}
     method_handles=[plt.Line2D([],[],marker="o",linestyle="",color=PALETTE[m],label=method_labels[m]) for m in ["random","probability","uncertainty","v0","v4b","hybrid"]]
     budget_handles=[plt.Line2D([],[],marker=marker,linestyle="",color="#444444",label=f"K={k}") for k,marker in markers.items()]
-    ax.legend(handles=budget_handles,title="Budget",frameon=False,loc="upper left",fontsize=7,title_fontsize=8)
-    fig.legend(handles=method_handles,title="Method",frameon=False,ncol=3,loc="lower center",bbox_to_anchor=(.5,.005),fontsize=7,title_fontsize=8)
-    fig.subplots_adjust(bottom=.26)
+    # Both legends live in a dedicated band below the axes so neither can
+    # conceal an operating point at either end of the log-latency axis.
+    fig.legend(handles=budget_handles,title="Budget",frameon=False,ncol=3,loc="lower center",bbox_to_anchor=(.5,.14),fontsize=7,title_fontsize=8)
+    fig.legend(handles=method_handles,title="Method",frameon=False,ncol=3,loc="lower center",bbox_to_anchor=(.5,.015),fontsize=7,title_fontsize=8)
+    fig.subplots_adjust(bottom=.31, top=.95)
     ax.set(xscale="log",xlabel="End-to-end latency (s/image; log scale)",ylabel="Pooled Dice"); ax.grid(alpha=.25); save(fig,"main_quality_runtime_tradeoff",apply_tight_layout=False)
     # Candidate scaling (only methods with retained timing rows).
     z=r[r.selector.isin(["uncertainty","v0","v4b","hybrid"])].copy()

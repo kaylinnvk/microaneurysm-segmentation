@@ -7,17 +7,17 @@ Microaneurysms (MAs) are tiny retinal lesions associated with diabetic retinopat
 
 > Can a selector learn which patches are worth refining, so a two-stage system retains exhaustive-refinement quality with far fewer Patch U-Net evaluations?
 
-Our system first produces a coarse full-image probability map, ranks native-resolution candidate patches, runs a Patch U-Net on only the top-$K$ candidates, and fuses those predictions into the coarse map.
+Our system first produces a coarse full-image probability map, ranks native-resolution candidate patches, runs a Patch U-Net on only the top-K candidates, and fuses those predictions into the coarse map.
 
 ![Selective-refinement pipeline](docs/assets/pipeline_architecture.png)
 
-Candidate coordinates are native-image $(x, y)$ top-left locations. The final protocol uses $256 \times 256$ patches, stride $128$, uniform overlap aggregation, fusion $\alpha=0.5$, and threshold $0.5$. See [interfaces](docs/interfaces.md) and [the frozen protocol](docs/frozen_test_protocol.md).
+Candidate coordinates are native-image `(x, y)` top-left locations. The final protocol uses 256 × 256 patches with a stride of 128 pixels, uniform overlap aggregation, fusion weight 0.5, and threshold 0.5. See [interfaces](docs/interfaces.md) and [the frozen protocol](docs/frozen_test_protocol.md).
 
 ## Project overview and key findings
 
-- **Oracle diagnostics showed potential, not a deployable solution.** On DDR validation, a ground-truth-dependent standalone-benefit oracle reached Dice 0.47716 at $K=25$, versus 0.46461 for exhaustive equal fusion.
-- **Learned ranking improved a local development target, but not final segmentation consistently.** The morphology-aware V4b MLP was the strongest expanded-feature model for OOF standalone benefit at small budgets, while simple probability/uncertainty heuristics achieved higher selective Dice on frozen DDR test at $K=25$.
-- **Selective refinement can be efficient on DDR.** Frozen uncertainty selection at $K=25$ reached Dice 0.28579 versus 0.29099 for exhaustive fusion (98.21% of exhaustive Dice), with measured 100.40 ms/image versus 486.24 ms/image for exhaustive fusion.
+- **Oracle diagnostics showed potential, not a deployable solution.** On DDR validation, a ground-truth-dependent standalone-benefit oracle reached Dice 0.47716 at K=25, versus 0.46461 for exhaustive equal fusion.
+- **Learned ranking improved a local development target, but not final segmentation consistently.** The morphology-aware V4b MLP was the strongest expanded-feature model for OOF standalone benefit at small budgets, while simple probability/uncertainty heuristics achieved higher selective Dice on frozen DDR test at K=25.
+- **Selective refinement can be efficient on DDR.** Frozen uncertainty selection at K=25 reached Dice 0.28579 versus 0.29099 for exhaustive fusion (98.21% of exhaustive Dice), with measured 100.40 ms/image versus 486.24 ms/image for exhaustive fusion.
 - **Refinement did not transfer reliably to IDRiD.** On the external 27-image IDRiD test set, coarse-only Dice was 0.3598 and every tested refinement configuration was lower. DDR and IDRiD are reported separately and are never pooled.
 - **Feature cost matters.** V4b and hybrid used fewer Patch U-Net evaluations but were slower than exhaustive fusion in the measured DDR benchmark because current morphology extraction is expensive.
 - **Background selection is an observed limitation, not a complete explanation.** The post-hoc FOV audit found genuine out-of-FOV selections for learned methods. A separate DDR-validation filtering ablation did not consistently improve Dice; its patch-count reductions are not measured latency savings.
@@ -28,7 +28,7 @@ The frozen protocol and saved result documents linked below are the numerical so
 
 ### Data and preprocessing
 
-DDR supplies 383/149/225 train/validation/test images. IDRiD's official 27-image test set is an external evaluation set; it was not used for fine-tuning or threshold optimization in the frozen workflow. RGB images are aspect-preservingly resized and padded to $1024 \times 1024$ for the Coarse U-Net, then probabilities are restored to native resolution. MA masks are binarized with $m > 0$.
+DDR supplies 383/149/225 train/validation/test images. IDRiD's official 27-image test set is an external evaluation set; it was not used for fine-tuning or threshold optimization in the frozen workflow. RGB images are aspect-preservingly resized and padded to 1024 × 1024 for the Coarse U-Net, then probabilities are restored to native resolution. MA masks are binarized where mask values are positive.
 
 See [data layout and preprocessing](docs/data.md), [coordinate conventions](docs/interfaces.md), and [the frozen protocol](docs/frozen_test_protocol.md).
 
@@ -36,50 +36,50 @@ See [data layout and preprocessing](docs/data.md), [coordinate conventions](docs
 
 | Component | Input and configuration | Role in the final pipeline |
 | --- | --- | --- |
-| **Coarse U-Net** | RGB image resized/padded to $1024 \times 1024$; base width 16 | Produces a full-image probability map, restored to native resolution. |
-| **Patch U-Net** | Native RGB $256 \times 256$ crop; widths $(16, 32, 64, 128)$ with GroupNorm | Refines only selected candidates; running it on every candidate is the exhaustive reference. |
+| **Coarse U-Net** | RGB image resized/padded to 1024 × 1024; base width 16 | Produces a full-image probability map, restored to native resolution. |
+| **Patch U-Net** | Native RGB 256 × 256 crop; widths 16, 32, 64, and 128 with GroupNorm | Refines only selected candidates; running it on every candidate is the exhaustive reference. |
 
 ### Patch-selection strategies
 
-All selectors rank the same native $256 \times 256$, stride-$128$ candidate grid from coarse outputs. Selective evaluation uses $K \in \{5, 10, 25\}$; random results average frozen seeds 42, 123, 456, 789, and 2026.
+All selectors rank the same native 256 × 256 candidate grid with a stride of 128 pixels from coarse outputs. Selective evaluation uses K = 5, 10, or 25; random results average frozen seeds 42, 123, 456, 789, and 2026.
 
 | Category | Selector | Frozen configuration |
 | --- | --- | --- |
 | Random baseline | **Random** | Deterministic per-image candidate shuffle. |
 | Heuristic | **Probability** | Maximum coarse probability in a candidate. |
 | Heuristic | **Uncertainty** | Mean binary entropy in a candidate. |
-| Learned | **V0** | Seven coarse probability/entropy features; $7 \to 32 \to 16 \to 1$ ReLU MLP, 801 parameters. |
-| Learned | **V4b** | V0 features, $p_{95}$/$p_{99}$ and entropy-fraction features, plus 12 local component features; $22 \to 32 \to 16 \to 1$ ReLU MLP, 1,281 parameters. |
-| Hybrid | **Hybrid** | Fixed $0.75$ V4b and $0.25$ uncertainty within-image percentile-rank mix. |
+| Learned | **V0** | Seven coarse probability/entropy features; 7 → 32 → 16 → 1 ReLU MLP, 801 parameters. |
+| Learned | **V4b** | V0 features, 95th/99th percentiles and entropy-fraction features, plus 12 local component features; 22 → 32 → 16 → 1 ReLU MLP, 1,281 parameters. |
+| Hybrid | **Hybrid** | Fixed 0.75 V4b and 0.25 uncertainty within-image percentile-rank mix. |
 
 ### Learned benefit prediction
 
 The learned target is standalone local lesion-level benefit, rather than global Dice gain:
 
-$$
+```math
 B_j = (TP_{\mathrm{refined},j} - TP_{\mathrm{coarse},j})
 - \lambda_{\mathrm{FP}}(FP_{\mathrm{refined},j} - FP_{\mathrm{coarse},j}),
 \qquad \lambda_{\mathrm{FP}} = 1.
-$$
+```
 
-TP/FP counts use local one-to-one 8-connected component matching. Targets use out-of-fold segmentation predictions; deployment selectors use only coarse-probability-derived features. With stable within-image percentile ranks $R(\cdot)$, the hybrid score is
+TP/FP counts use local one-to-one 8-connected component matching. Targets use out-of-fold segmentation predictions; deployment selectors use only coarse-probability-derived features. With stable within-image percentile ranks, the hybrid score is
 
-$$
-s_j = 0.75\,R(\widehat{B}^{\mathrm{V4b}}_j) + 0.25\,R(\overline{H}_j).
-$$
+```math
+s_j = 0.75 R(\widehat{B}^{\mathrm{V4b}}_j) + 0.25 R(\overline{H}_j)
+```
 
 ### Prediction fusion
 
 For selected-patch union $U_K$, overlapping patch probabilities are uniformly averaged into $p_{\mathrm{patch}}(x)$, then fused as
 
-$$
+```math
 p_{\mathrm{final}}(x) =
 \begin{cases}
 (1-\alpha)p_{\mathrm{coarse}}(x) + \alpha p_{\mathrm{patch}}(x), & x \in U_K, \\
 p_{\mathrm{coarse}}(x), & x \notin U_K,
 \end{cases}
 \qquad \alpha=0.5.
-$$
+```
 
 Final foreground is $p_{\mathrm{final}}(x) \ge 0.5$. The [paper-writing notes](docs/report/learned_selector_paper_notes.md) and [MLP experiment log](docs/mlp_selector_experiments.md) contain OOF, normalisation, architecture, and ablation details.
 
@@ -95,7 +95,7 @@ Final foreground is $p_{\mathrm{final}}(x) \ge 0.5$. The [paper-writing notes](d
 
 ### Final frozen DDR test: selected operating points
 
-All rows use $\alpha=0.5$ and threshold $0.5$; random is the mean of five frozen seed-specific pooled results. Dice is pooled pixel Dice, lesion sensitivity uses one-to-one 8-connected lesion matching, and FP/image is unmatched predicted components per image.
+All rows use fusion weight 0.5 and threshold 0.5; random is the mean of five frozen seed-specific pooled results. Dice is pooled pixel Dice, lesion sensitivity uses one-to-one 8-connected lesion matching, and FP/image is unmatched predicted components per image.
 
 | Method | Budget | Dice | Lesion sensitivity | FP/image |
 | --- | ---: | ---: | ---: | ---: |
@@ -109,7 +109,7 @@ All rows use $\alpha=0.5$ and threshold $0.5$; random is the mean of five frozen
 
 ![DDR held-out Dice versus patch budget](docs/assets/ddr_dice_vs_budget.png)
 
-[*PDF version*](docs/assets/ddr_dice_vs_budget.pdf) · Full metric tables, bootstrap comparisons, FROC interpretation, and all budgets are in [the frozen DDR results](docs/final_evaluation_results.md). The prespecified learned comparison was hybrid $K=5$ versus uncertainty $K=5$: Dice difference $-0.00660$ (nominal 95% CI $[-0.01182, -0.00179]$); it did not demonstrate an overall learned-selector advantage.
+[*PDF version*](docs/assets/ddr_dice_vs_budget.pdf) · Full metric tables, bootstrap comparisons, FROC interpretation, and all budgets are in [the frozen DDR results](docs/final_evaluation_results.md). The prespecified learned comparison was hybrid K=5 versus uncertainty K=5: Dice difference −0.00660 (nominal 95% CI [−0.01182, −0.00179]); it did not demonstrate an overall learned-selector advantage.
 
 ### External IDRiD test
 
@@ -131,10 +131,10 @@ All rows use $\alpha=0.5$ and threshold $0.5$; random is the mean of five frozen
 
 | Question | Evidence | Finding |
 | --- | --- | --- |
-| Can benefit ranking improve? | OOF ablation | V4b achieved OOF standalone benefit@5/@10/@25 of **0.490/0.377/0.178**, strongest expanded model at $K=5/10$. |
-| Did it transfer to final segmentation? | DDR validation and frozen test | No consistent gain: DDR-test V4b Dice was 0.27385 and uncertainty 0.28579 at $K=25$. |
-| What is the DDR quality–efficiency trade-off? | Uncached RTX 2080 Ti benchmark | Uncertainty $K=25$: 100.40 ms/image, median 90.91 ms, $4.843\times$ speedup versus exhaustive; V4b/hybrid were slower than exhaustive. |
-| Does FOV filtering explain the gap? | Post-hoc caches and DDR validation | DDR $K=25$ zero-FOV rates: V0 18.42%, V4b 24.50%, hybrid 23.72%; filtering/refilling did not consistently improve Dice. |
+| Can benefit ranking improve? | OOF ablation | V4b achieved OOF standalone benefit@5/@10/@25 of **0.490/0.377/0.178**, strongest expanded model at K=5/10. |
+| Did it transfer to final segmentation? | DDR validation and frozen test | No consistent gain: DDR-test V4b Dice was 0.27385 and uncertainty 0.28579 at K=25. |
+| What is the DDR quality–efficiency trade-off? | Uncached RTX 2080 Ti benchmark | Uncertainty K=25: 100.40 ms/image, median 90.91 ms, 4.843× speedup versus exhaustive; V4b/hybrid were slower than exhaustive. |
+| Does FOV filtering explain the gap? | Post-hoc caches and DDR validation | DDR K=25 zero-FOV rates: V0 18.42%, V4b 24.50%, hybrid 23.72%; filtering/refilling did not consistently improve Dice. |
 
 ![DDR quality–runtime trade-off](docs/assets/ddr_quality_runtime_tradeoff.png)
 
@@ -142,17 +142,17 @@ All rows use $\alpha=0.5$ and threshold $0.5$; random is the mean of five frozen
 
 ## Qualitative results
 
-The following purposively selected examples illustrate observed behaviours; they are not representative estimates of aggregate performance. Green/red/blue marks lesion-level one-to-one matched TP / FP / FN components. A $7 \times 7$ display-only dilation improves visibility of microscopic lesions; it does not alter predictions or metrics.
+The following purposively selected examples illustrate observed behaviours; they are not representative estimates of aggregate performance. Green/red/blue marks lesion-level one-to-one matched TP / FP / FN components. A 7 × 7 display-only dilation improves visibility of microscopic lesions; it does not alter predictions or metrics.
 
 ![Qualitative segmentation comparison: TP preservation, high-FP failure, and external degradation](docs/assets/qualitative_segmentation_comparison.png)
 
-*Purposively selected frozen-cache crops: DDR `20170506085734414` illustrates TP preservation, DDR `007-4850-300` a high-FP failure, and IDRiD `IDRiD_63` refinement degradation. TP/FP/FN are one-to-one lesion matches; display-only $7 \times 7$ dilation does not alter predictions or metrics.*
+*Purposively selected frozen-cache crops: DDR `20170506085734414` illustrates TP preservation, DDR `007-4850-300` a high-FP failure, and IDRiD `IDRiD_63` refinement degradation. TP/FP/FN are one-to-one lesion matches; display-only 7 × 7 dilation does not alter predictions or metrics.*
 
 [*PDF version*](docs/assets/qualitative_segmentation_comparison.pdf)
 
 ![Actual frozen K=5 patch selections](docs/assets/qualitative_patch_selection.png)
 
-*Actual frozen $K=5$ uncertainty, V0, V4b, and hybrid candidate boundaries. GT markers are display-dilated for readability; genuine background selections and diagnostic-RGB zero-FOV counts are retained rather than corrected.*
+*Actual frozen K=5 uncertainty, V0, V4b, and hybrid candidate boundaries. GT markers are display-dilated for readability; genuine background selections and diagnostic-RGB zero-FOV counts are retained rather than corrected.*
 
 [*PDF version*](docs/assets/qualitative_patch_selection.pdf)
 
