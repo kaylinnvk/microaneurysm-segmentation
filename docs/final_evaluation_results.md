@@ -274,7 +274,7 @@ Uncertainty K=25 retains 98.21% of exhaustive Dice (ratio, not statistical equiv
 
 Selective high-resolution refinement can substantially reduce inference cost while preserving much of exhaustive segmentation quality. On the held-out DDR test set, uncertainty-based selection of 25 patches retains 98.21% of exhaustive equal-fusion Dice, avoids 91.70% of patch evaluations, and achieves a 4.84× end-to-end speedup. Learned benefit prediction does not consistently outperform simple heuristics. Morphological features improve local ranking in development but introduce substantial computational overhead, and the primary hybrid configuration does not demonstrate a clear detection advantage on test. These results highlight the importance of refinement reliability, generalization of benefit estimates, alignment of training objectives with downstream metrics, and low-cost selection features.
 
-Future work (not part of frozen results): context-aware patch refinement, hard-negative mining, overlap-aware benefit targets, inexpensive or vectorized morphology, external validation, and patient-aware uncertainty estimates where identifiers permit. Do not present these as completed experiments.
+Future work (not part of frozen results): context-aware patch refinement, hard-negative mining, overlap-aware benefit targets, inexpensive or vectorized morphology, further independent external validation, and patient-aware uncertainty estimates where identifiers permit. Do not present these as completed experiments.
 
 ## 10. Reproducibility and source map
 
@@ -305,3 +305,7 @@ All test tables were extracted from supplied summary JSON or recomputed from sup
 - Paired difference forest plot with primary comparison distinguished from exploratory secondary comparisons.
 - Lesion complementarity and FP counts on lesion-free images.
 
+
+## 11. External evaluation update (8 December 2026)
+
+The DDR results above are preserved as a dataset-specific record. The subsequent [external IDRiD evaluation](external_idrid_evaluation.md) uses the same frozen models and settings on 27 official test images. Coarse-only Dice is 0.3598, exhaustive fusion Dice is 0.2434, and patch-only FP/image is 79.556. No tested selective method exceeds coarse-only Dice on IDRiD, although learned methods outperform uncertainty there. Consequently, the DDR quality–runtime conclusion must not be generalized to IDRiD. Runtime was measured only on DDR. The report should discuss refinement reliability under distribution shift and distinguish fixed absolute budgets from candidate fractions.

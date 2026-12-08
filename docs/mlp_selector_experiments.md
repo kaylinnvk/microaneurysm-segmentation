@@ -1,7 +1,7 @@
 # MLP Patch Selector: Design and Experiment Log
 
 **Project:** Learning to Select Patches for Microaneurysm Detection in Retinal Images (DDA4220)  
-**Status:** Model-development experiments through 7 December 2026; held-out evaluation pending.  
+**Status:** Model-development experiments through 7 December 2026; subsequent frozen evaluations completed (see companion documents).  
 **Scope:** Selector design, training objectives, feature ablations, generalization, and hybrid selection. This is an internal research record, not the final paper.
 
 ## 1. Research objective and controlled setup
@@ -263,3 +263,7 @@ Paths relative to the repository root (large generated files stay out of Git):
 ### Evidence and limitations of this log
 
 Downstream tables were extracted from the actual uploaded JSON summaries (V0, heuristic runs, V1–V3 ZIPs, V4 ZIP, hybrid ZIP). Representative OOF rankings were independently recomputed from `oof_candidate_arrays.npz`. Training settings, multi-seed summaries, regeneration details and corrected DDR ranking numbers come from the team's reported implementation/recovery logs; the full corrected DDR candidate shards and training histories were not supplied for this document, so those numbers were not independently recomputed. Paths refer to reported repository locations, not files verified on the live repository. Checkpoint selection and repeated development comparisons on DDR validation make held-out testing essential. No new experiments were run to produce this log.
+
+## Post-development evaluation links
+
+The development history above remains unchanged. Final DDR quality and runtime results are in [final_evaluation_results.md](final_evaluation_results.md); external IDRiD results are in [external_idrid_evaluation.md](external_idrid_evaluation.md). On IDRiD, learned selection exceeds uncertainty in Dice but no tested refinement configuration exceeds coarse-only Dice. This qualifies any DDR-specific claim of selector superiority. See [frozen_test_protocol.md](frozen_test_protocol.md) for the reconstructed protocol and external extension.
