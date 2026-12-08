@@ -7,7 +7,7 @@ diagnostic/post-hoc only and no candidate or frozen result is modified.
 """
 from __future__ import annotations
 
-import argparse, json, os, sys
+import argparse, hashlib, json, os, sys
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -113,20 +113,25 @@ def plots(output: Path, summary: list[dict]) -> None:
 
 def main() -> None:
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dataset",choices=("ddr","idrid"),required=True); parser.add_argument("--cache-dir",type=Path,required=True); parser.add_argument("--output-dir",type=Path,required=True)
+    parser.add_argument("--dataset",choices=("ddr","idrid"),required=True); parser.add_argument("--split",choices=("train","valid","test"),default="test",help="Split represented by the cache (default: test)."); parser.add_argument("--cache-dir",type=Path,required=True); parser.add_argument("--output-dir",type=Path,required=True)
     parser.add_argument("--v0-checkpoint",type=Path,required=True); parser.add_argument("--v4b-checkpoint",type=Path,required=True); parser.add_argument("--split-csv",type=Path)
     parser.add_argument("--budgets",type=int,nargs="+",default=[5,10,25]); parser.add_argument("--random-seeds",type=int,nargs="+",default=[42,123,456,789,2026]); parser.add_argument("--threads",type=int,default=4); parser.add_argument("--resume",action="store_true"); parser.add_argument("--max-images",type=int)
     args=parser.parse_args()
     if any(x <= 0 for x in args.budgets) or args.threads < 1: parser.error("budgets and threads must be positive")
     torch.set_num_threads(args.threads); cache=load_cache(args.cache_dir); patch_size=cache.metadata.get("patch_size")
     if patch_size != 256: raise ValueError(f"Expected 256-pixel cache geometry, found {patch_size}")
-    split=args.split_csv or ROOT/f"data/splits/{args.dataset}/test.csv"; paths=rgb_paths(split)
+    if cache.metadata.get("dataset") != args.dataset or cache.metadata.get("split") != args.split:
+        raise ValueError(f"Cache provenance is dataset={cache.metadata.get('dataset')!r}, split={cache.metadata.get('split')!r}; requested dataset={args.dataset!r}, split={args.split!r}")
+    split=args.split_csv or ROOT/f"data/splits/{args.dataset}/{args.split}.csv"; paths=rgb_paths(split)
     model, scaler, metadata=load_selector_checkpoint(args.v0_checkpoint); v0=LearnedBenefitSelector(model,scaler,metadata["feature_names"])
     model, scaler, metadata=load_selector_checkpoint(args.v4b_checkpoint); v4b=LearnedBenefitSelector(model,scaler,metadata["feature_names"])
     if v0.feature_schema != "original" or v4b.feature_schema != "v4b": raise ValueError("Expected frozen V0/original and V4b/v4b checkpoints")
     hybrid=RankNormalizedHybridSelector(v4b.model,v4b.scaler,v4b.feature_names,mlp_weight=.75)
-    ids=cache.image_ids(); ids=ids[:args.max_images] if args.max_images else ids
-    config={"version":VERSION,"exploratory_post_hoc":True,"dataset":args.dataset,"cache_metadata":cache.metadata,"fov_definition":"native RGB max(R,G,B) > 13","fov_use":"filtering ablation only; frozen candidates/results unchanged","budgets":args.budgets,"random_seeds":args.random_seeds,"alpha":.5,"threshold":.5,"patch_size":patch_size,"v0_checkpoint":str(args.v0_checkpoint.resolve()),"v4b_checkpoint":str(args.v4b_checkpoint.resolve()),"image_ids":ids}
+    ids=cache.image_ids(); missing=sorted(set(ids)-set(paths))
+    if missing: raise KeyError(f"{len(missing)} cache IDs are absent from requested {args.dataset}/{args.split} manifest; first={missing[:5]}")
+    ids=ids[:args.max_images] if args.max_images else ids
+    manifest_bytes=(args.cache_dir/"run.json").read_bytes(); cache_identity={"path":str(args.cache_dir.resolve()),"run_json_sha256":hashlib.sha256(manifest_bytes).hexdigest()}
+    config={"version":VERSION,"exploratory_post_hoc":True,"dataset":args.dataset,"split":args.split,"cache_identity":cache_identity,"cache_metadata":cache.metadata,"fov_definition":"native RGB max(R,G,B) > 13","fov_use":"filtering ablation only; frozen candidates/results unchanged","budgets":args.budgets,"random_seeds":args.random_seeds,"alpha":.5,"threshold":.5,"patch_size":patch_size,"v0_checkpoint":str(args.v0_checkpoint.resolve()),"v4b_checkpoint":str(args.v4b_checkpoint.resolve()),"image_ids":ids}
     state_path=args.output_dir/"resume_state.json"; args.output_dir.mkdir(parents=True,exist_ok=True)
     if state_path.exists():
         state=json.loads(state_path.read_text(encoding="utf-8"))
