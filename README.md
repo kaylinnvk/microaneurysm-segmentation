@@ -23,6 +23,26 @@ Our proposed pipeline:
 
 Datasets are not included in this repository.
 
+## Final reproducible pipeline
+
+The final report uses the frozen coarse U-Net, Patch U-Net, V0 selector, and
+V4b (seed 43) selector specified in
+[the frozen protocol](docs/frozen_test_protocol.md). Final evaluation uses
+native 256 x 256 patches with stride 128, uniform overlap aggregation,
+alpha=0.5 fusion, threshold=0.5, and K=5/10/25. The validation-selected
+hybrid is V4b/uncertainty percentile-rank fusion with V4b weight 0.75.
+
+Use [the final DDR results](docs/final_evaluation_results.md) and
+[external IDRiD results](docs/external_idrid_evaluation.md) as the source of
+truth; IDRiD is external evaluation and is not pooled with DDR. The final
+figure/table inventory and all ignored-artifact locations are recorded in
+[the archival manifest](docs/report/artifact_backup_manifest.md).
+
+Checkpoints, saved outputs, prediction caches, raw data, and AIStation
+environment exports are deliberately excluded from Git. They must be restored
+from the team OneDrive archive according to the archival manifest before
+reproducing frozen results.
+
 ## Repository Structure
 
 ```text
@@ -79,6 +99,11 @@ documented in [docs/interfaces.md](docs/interfaces.md).
 For baseline two-stage inference, evaluation, experiment sweeps, checkpoint
 contracts, and output interpretation, see the
 [pipeline integration guide](docs/pipeline_usage.md).
+
+Historical development commands in `docs/pipeline_usage.md` using budgets
+50/100/200, and `scripts/generate_fixed_selector_targets.py`, are retained for
+research provenance only. They are superseded by the frozen final protocol and
+must not be used to reproduce or extend final reported results.
 
 ## Collaboration
 

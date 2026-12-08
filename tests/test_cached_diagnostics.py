@@ -142,3 +142,33 @@ def test_cached_heuristic_selector_comparison_is_resumable_and_nested(tmp_path, 
     bad = command.copy(); bad[bad.index("--budgets") + 1] = "1"
     failed = subprocess.run(bad + ["--resume"], cwd=Path(__file__).parents[1], capture_output=True, text=True)
     assert failed.returncode != 0 and "incompatible" in failed.stderr
+
+
+def test_cached_selector_supports_learned_and_original_benefit_oracle(tmp_path):
+    """MLP ranking is deployable; original-benefit ranking is explicitly diagnostic."""
+    from src.models.selector import BenefitMLP, FeatureStandardizer, save_selector_checkpoint
+    from src.selection.features import FEATURE_NAMES
+
+    metadata = {"dataset": "synthetic", "patch_size": 2, "patch_threshold": .5}
+    cache = PredictionCache(tmp_path / "cache", metadata)
+    coarse = torch.tensor([[.1, .1, .8, .8], [.1, .1, .8, .8]])
+    target = torch.tensor([[0., 0., 1., 0.], [0., 0., 0., 0.]])
+    coordinates = [(0, 0), (1, 0), (2, 0)]
+    patches = torch.stack((torch.zeros(1, 2, 2), target[:, :2][None], target[:, 2:][None]))
+    cache.save("a", {"coarse_probs": coarse, "patch_probs": coarse, "target": target,
+                     "coordinates": coordinates, "candidate_coordinates": coordinates,
+                     "individual_patch_probs": patches.float()})
+    model = BenefitMLP(len(FEATURE_NAMES)); scaler = FeatureStandardizer().fit(torch.zeros(2, len(FEATURE_NAMES)))
+    checkpoint = tmp_path / "selector.pt"
+    save_selector_checkpoint(checkpoint, model, scaler, FEATURE_NAMES, {}, {"valid_loss": [0.]})
+    output = tmp_path / "comparison"
+    command = [sys.executable, "scripts/compare_cached_selectors.py", "--cache-dir", str(cache.root),
+               "--output-dir", str(output), "--patch-size", "2", "--budgets", "0", "1", "2",
+               "--fusion-alphas", ".5", "1", "--selectors", "learned", "original-benefit-oracle",
+               "--selector-checkpoint", str(checkpoint), "--progress-every", "1"]
+    subprocess.run(command, check=True, cwd=Path(__file__).parents[1], capture_output=True, text=True)
+    rows = list(__import__("csv").DictReader((output / "heuristic_selector_comparison.csv").open()))
+    assert {row["selector"] for row in rows} == {"learned", "original-benefit-oracle"}
+    assert all("overlap_fraction" in row for row in rows)
+    saved = json.loads((output / "resume_state.json").read_text())
+    assert saved["configuration"]["selector_checkpoint"]["sha256"]

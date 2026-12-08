@@ -10,6 +10,7 @@ from src.data_processing.patches import (
     generate_patch_coordinates,
 )
 from src.evaluation.merging import merge_patch_predictions
+from src.evaluation.valid_region_metrics import estimate_retinal_fov
 from src.selection.strategies import select_probability
 
 
@@ -24,11 +25,15 @@ def run_pipeline(
     stride: int = 128,
     patch_batch_size: int = 8,
     selector: Callable = select_probability,
+    *,
+    export_fov_mask: bool = False,
+    mask_threshold: float = 0.5,
 ) -> dict:
     """Run coarse prediction, patch selection, refinement and merging.
 
     Expects single-image, unbatched samples from RetinalDataset.
     Both models must be on the same device.
+    When requested, final_mask is a binary prediction restricted to the retinal FOV.
     """
     if isinstance(budget, bool) or not isinstance(budget, int) or budget < 0:
         raise ValueError("budget must be a non-negative integer")
@@ -41,6 +46,8 @@ def run_pipeline(
 
     if patch_batch_size <= 0:
         raise ValueError("patch_batch_size must be positive")
+    if export_fov_mask and not 0 <= mask_threshold <= 1:
+        raise ValueError("mask_threshold must be in [0, 1]")
 
     if coarse_sample["image_id"] != original_sample["image_id"]:
         raise ValueError("Coarse and original samples must match")
@@ -139,9 +146,13 @@ def run_pipeline(
         coordinates=selected,
     )
 
-    return {
+    output = {
         "coarse_probs": original_coarse_probs,
         "final_probs": merged_probs,
         "selected_coordinates": selected,
         "candidate_count": len(coordinates),
     }
+    if export_fov_mask:
+        fov = estimate_retinal_fov(original_image).to(merged_probs.device)
+        output["final_mask"] = (merged_probs >= mask_threshold) & fov
+    return output

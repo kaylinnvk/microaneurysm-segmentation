@@ -1,4 +1,12 @@
-# Baseline integration pipeline
+# Baseline integration pipeline (historical/development)
+
+> **Superseded for final reporting.** This guide preserves the original
+> baseline-integration and development workflow, including examples with
+> budgets 50/100/200. Final DDA4220 results instead use the frozen
+> K=5/10/25 protocol in [frozen_test_protocol.md](frozen_test_protocol.md),
+> [final_evaluation_results.md](final_evaluation_results.md), and
+> [external_idrid_evaluation.md](external_idrid_evaluation.md). Do not use
+> these historical commands to choose or extend final configurations.
 
 ## Setup and required artifacts
 

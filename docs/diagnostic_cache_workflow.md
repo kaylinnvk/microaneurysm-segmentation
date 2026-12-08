@@ -98,6 +98,39 @@ Adjust the paths, CUDA device, and batch size for the cluster. No scheduler is a
 
 ## Deployable selector comparison
 
+### Learned MLP and original-target oracle
+
+The selector comparison also accepts `learned`, which loads the production
+selector checkpoint and ranks only from cached coarse probabilities and the
+candidate grid.  It does not use ground truth or Patch U-Net probabilities
+until after ranking.  Its checkpoint SHA-256, feature ordering and model
+configuration are bound into resume provenance.
+
+`original-benefit-oracle` is different: it ranks using the exact standalone
+lesion-benefit definition used for selector target generation.  It reads ground
+truth and individual cached Patch U-Net predictions, so it is diagnostic-only,
+not deployable.  Both selectors report selected-patch overlap and union area.
+
+```bash
+python scripts/compare_cached_selectors.py \
+  --cache-dir predictions/ddr_valid_full_20261203 \
+  --output-dir outputs/ddr_valid_mlp_target_diagnostics \
+  --patch-size 256 --budgets 0 5 10 25 --fusion-alphas 0.5 1.0 \
+  --selectors learned original-benefit-oracle \
+  --selector-checkpoint outputs/selector/selector_best.pt --threads 4
+```
+
+For OOF target and ranking diagnostics (no segmentation inference or label
+generation), run:
+
+```bash
+python scripts/diagnose_selector_oof.py \
+  --npz outputs/selector/benefits_ddr_train.npz \
+  --metadata outputs/selector/benefits_ddr_train.npz.json \
+  --selector-checkpoint outputs/selector/selector_best.pt \
+  --output-dir outputs/selector_oof_diagnostics
+```
+
 `scripts/compare_cached_selectors.py` evaluates the existing production
 selectors without loading either model. Random selection uses the same
 per-image SHA-256-derived seed as `run_pipeline.py`, then takes nested prefixes

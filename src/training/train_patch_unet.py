@@ -10,7 +10,7 @@ import torch
 from torch.utils.data import DataLoader, Subset
 
 from src.data_processing.datasets import PatchDataset, RetinalDataset
-from src.evaluation.full_image import evaluate_full_images
+from src.evaluation.full_image_optimized import evaluate_full_images
 from src.models.patch_unet import PatchUNet, WeightedBCEDiceLoss
 from src.training.checkpoints import load_checkpoint, save_checkpoint
 
@@ -76,28 +76,53 @@ def _should_run_full_validation(epoch: int, epochs: int, interval: int) -> bool:
     return epoch % interval == 0 or epoch == epochs
 
 
-def _epoch(model, loader, criterion, device, optimizer=None, label="epoch"):
+def _should_run_patch_validation(epoch: int, interval: int) -> bool:
+    return epoch % interval == 0
+
+
+def _epoch(
+    model,
+    loader,
+    criterion,
+    device,
+    optimizer=None,
+    label="epoch",
+    scaler=None,
+    amp_enabled=False,
+):
     training = optimizer is not None
     model.train(training)
-    total = 0.0
+    total = torch.zeros((), dtype=torch.float64, device=device)
     batches = 0
     total_batches = len(loader)
     progress_interval = max(1, total_batches // 10)
+    non_blocking = torch.device(device).type == "cuda"
     for batch_index, batch in enumerate(loader, start=1):
-        images, masks = batch["image"].to(device), batch["mask"].to(device)
+        images = batch["image"].to(device, non_blocking=non_blocking)
+        masks = batch["mask"].to(device, non_blocking=non_blocking)
         if training:
             optimizer.zero_grad(set_to_none=True)
         with torch.set_grad_enabled(training):
-            logits = model(images)
-            loss = criterion(logits, masks)
+            with torch.autocast(
+                torch.device(device).type,
+                dtype=torch.float16,
+                enabled=amp_enabled,
+            ):
+                logits = model(images)
+            loss = criterion(logits.float(), masks.float())
             if training:
-                loss.backward()
-                optimizer.step()
-        total += loss.detach().item()
+                if scaler is not None and scaler.is_enabled():
+                    scaler.scale(loss).backward()
+                    scaler.step(optimizer)
+                    scaler.update()
+                else:
+                    loss.backward()
+                    optimizer.step()
+        total.add_(loss.detach().to(torch.float64))
         batches += 1
         if batch_index % progress_interval == 0 or batch_index == total_batches:
             print(f"[{label}] batch {batch_index}/{total_batches}", flush=True)
-    return total / max(batches, 1)
+    return (total / max(batches, 1)).item()
 
 
 def train(config: dict) -> dict:
@@ -117,6 +142,8 @@ def train(config: dict) -> dict:
                                     config["positive_weight"]).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=config["learning_rate"],
                                   weight_decay=config["weight_decay"])
+    amp_enabled = bool(config["amp"] and device.type == "cuda")
+    scaler = torch.amp.GradScaler("cuda", enabled=amp_enabled)
     print("[setup] Building training patch dataset...", flush=True)
     train_ds = PatchDataset(dataset="ddr", split="train", sampling="balanced",
                             patch_size=config["patch_size"], stride=config["stride"],
@@ -141,10 +168,12 @@ def train(config: dict) -> dict:
     valid_images = RetinalDataset("ddr", "valid", mode=("paper" if preprocessing == "paper" else "original"),
                                   image_size=(768, 768))
     generator = torch.Generator().manual_seed(seed)
+    pin_memory = device.type == "cuda"
     train_loader = DataLoader(train_ds, batch_size=config["batch_size"], shuffle=True,
-                              num_workers=config["workers"], generator=generator)
+                              num_workers=config["workers"], generator=generator,
+                              pin_memory=pin_memory)
     valid_loader = DataLoader(patch_valid_subset, batch_size=config["batch_size"], shuffle=False,
-                              num_workers=config["workers"])
+                              num_workers=config["workers"], pin_memory=pin_memory)
     output = Path(config["output_dir"])
     best_dice = float("-inf")
     start_epoch = 1
@@ -152,17 +181,31 @@ def train(config: dict) -> dict:
         saved = load_checkpoint(
             config["resume"], model, optimizer, device, generator=generator,
             expected_preprocessing=preprocessing,
+            scaler=scaler,
         )
         start_epoch = int(saved["epoch"]) + 1
         best_dice = float(saved.get("best_full_image_dice", float("-inf")))
     history = []
     for epoch in range(start_epoch, config["epochs"] + 1):
         print(f"[epoch {epoch}/{config['epochs']}] Training...", flush=True)
-        train_loss = _epoch(model, train_loader, criterion, device, optimizer, f"epoch {epoch} train")
-        print(f"[epoch {epoch}/{config['epochs']}] Patch validation...", flush=True)
-        valid_loss = _epoch(model, valid_loader, criterion, device, label=f"epoch {epoch} validation")
+        train_loss = _epoch(
+            model, train_loader, criterion, device, optimizer,
+            f"epoch {epoch} train", scaler, amp_enabled,
+        )
+        validate_patches = _should_run_patch_validation(
+            epoch, config["patch_validation_every"]
+        )
+        valid_loss = None
+        if validate_patches:
+            print(f"[epoch {epoch}/{config['epochs']}] Patch validation...", flush=True)
+            valid_loss = _epoch(
+                model, valid_loader, criterion, device,
+                label=f"epoch {epoch} validation",
+                scaler=scaler, amp_enabled=amp_enabled,
+            )
         record = {"epoch": epoch, "train_loss": train_loss,
-                  "patch_valid_loss": valid_loss}
+                  "patch_valid_loss": valid_loss,
+                  "patch_validation_evaluated": validate_patches}
         validate_full = _should_run_full_validation(
             epoch, config["epochs"], config["full_validation_every"]
         )
@@ -175,9 +218,9 @@ def train(config: dict) -> dict:
             if metrics["dice"] > best_dice:
                 best_dice = metrics["dice"]
                 save_checkpoint(output / "best.pt", model, optimizer, epoch,
-                                config, metrics, best_dice, generator)
+                                config, metrics, best_dice, generator, scaler)
         save_checkpoint(output / "latest.pt", model, optimizer, epoch,
-                        config, record, best_dice, generator)
+                        config, record, best_dice, generator, scaler)
         record["best_full_image_dice"] = best_dice
         history.append(record)
         print(json.dumps(record, default=str))
@@ -210,6 +253,7 @@ def main() -> None:
     parser.add_argument("--positive-weight", type=float, default=1.0)
     parser.add_argument("--threshold", type=float, default=0.5)
     parser.add_argument("--patch-validation-samples", type=int, default=8192)
+    parser.add_argument("--patch-validation-every", type=int, default=1)
     parser.add_argument("--full-validation-every", type=int, default=5)
     parser.add_argument("--channels", type=_parse_channels, default=[16, 32, 64, 128])
     parser.add_argument("--norm-groups", type=int, default=8)
@@ -218,11 +262,13 @@ def main() -> None:
     parser.add_argument("--output-dir", default="outputs/patch_unet")
     parser.add_argument("--resume", default=None)
     parser.add_argument("--patch-cache", action="store_true")
+    parser.add_argument("--amp", action="store_true")
     parser.add_argument("--preprocessing", choices=("baseline", "paper"), default="baseline")
     args = vars(parser.parse_args())
     if (args["epochs"] < 1 or args["batch_size"] < 1
             or args["full_validation_every"] < 1
-            or args["patch_validation_samples"] <= 0):
+            or args["patch_validation_samples"] <= 0
+            or args["patch_validation_every"] < 1):
         parser.error("epochs, batch size, validation interval and validation sample count must be positive")
     train(args)
 
