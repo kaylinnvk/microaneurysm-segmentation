@@ -93,6 +93,22 @@ Final foreground is $p_{\mathrm{final}}(x) \ge 0.5$. The [paper-writing notes](d
 | IDRiD official test | 27 | External frozen quality evaluation | Separate report; no runtime benchmark. |
 | DDR validation | 149 | Development and exploratory FOV filtering | Not final test evidence. |
 
+### Final-result provenance
+
+Reported final segmentation values are transcribed from the frozen output summaries below; the Markdown reports are readable consolidations, not substitute experimental runs. Random rows are arithmetic means of the five frozen seed-specific pooled results (seeds 42, 123, 456, 789, and 2026); the remaining selector rows use one frozen configuration/checkpoint.
+
+| Result group | Frozen source artifact | Readable summary |
+| --- | --- | --- |
+| DDR coarse, patch-only, and exhaustive fusion | [`outputs/ddr_test_frozen_baselines_corrected/summary.json`](outputs/ddr_test_frozen_baselines_corrected/summary.json) | [`docs/final_evaluation_results.md`](docs/final_evaluation_results.md) |
+| DDR random, probability, uncertainty, and V0 | [`outputs/ddr_test_frozen_v0/summary.json`](outputs/ddr_test_frozen_v0/summary.json) | [`docs/final_evaluation_results.md`](docs/final_evaluation_results.md) |
+| DDR V4b and hybrid | [`outputs/ddr_test_frozen_v4b_hybrid/summary.json`](outputs/ddr_test_frozen_v4b_hybrid/summary.json) | [`docs/final_evaluation_results.md`](docs/final_evaluation_results.md) |
+| IDRiD coarse, patch-only, and exhaustive fusion | [`outputs/idrid_test_frozen_baselines/summary.json`](outputs/idrid_test_frozen_baselines/summary.json) | [`docs/external_idrid_evaluation.md`](docs/external_idrid_evaluation.md) |
+| IDRiD random, probability, uncertainty, and V0 | [`outputs/idrid_test_frozen_v0/summary.json`](outputs/idrid_test_frozen_v0/summary.json) | [`docs/external_idrid_evaluation.md`](docs/external_idrid_evaluation.md) |
+| IDRiD V4b and hybrid | [`outputs/idrid_test_frozen_v4b_hybrid/summary.json`](outputs/idrid_test_frozen_v4b_hybrid/summary.json) | [`docs/external_idrid_evaluation.md`](docs/external_idrid_evaluation.md) |
+| DDR runtime | [`outputs/ddr_test_frozen_runtime_v2/runtime_summary.csv`](outputs/ddr_test_frozen_runtime_v2/runtime_summary.csv) and [`per_image_runtime.csv`](outputs/ddr_test_frozen_runtime_v2/per_image_runtime.csv) | [`docs/final_evaluation_results.md`](docs/final_evaluation_results.md) |
+
+Use the corrected DDR baseline summary above, not the earlier baseline output. Older results under `results/` use superseded protocols and budgets and must not be cited as final frozen results.
+
 ### Final frozen DDR test: selected operating points
 
 All rows use fusion weight 0.5 and threshold 0.5; random is the mean of five frozen seed-specific pooled results. Dice is pooled pixel Dice, lesion sensitivity uses one-to-one 8-connected lesion matching, and FP/image is unmatched predicted components per image.
@@ -277,8 +293,3 @@ python scripts/generate_paper_qualitative_composites.py
 | Patch refinement | Melinda | [data/patch conventions](docs/data.md), [final DDR results](docs/final_evaluation_results.md) |
 | Learned selector and qualitative/FOV analysis | Catherine | [MLP development](docs/mlp_selector_experiments.md), [paper notes](docs/report/learned_selector_paper_notes.md), [FOV analysis](docs/experiments/fov_selection_analysis.md) |
 | Data preparation, integration, frozen evaluation | Kaylinn | [data guide](docs/data.md), [frozen protocol](docs/frozen_test_protocol.md), [external IDRiD evaluation](docs/external_idrid_evaluation.md) |
-
-
-## Citation and archival note
-
-This repository is a DDA4220 course project. Model checkpoints, raw data, full prediction caches, and generated-output archives are intentionally Git-ignored. The tracked source, split manifests, selected documentation assets, and OneDrive artifact manifest provide the portable project record; the team archive provides the complete reproducibility package.

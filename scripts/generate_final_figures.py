@@ -27,15 +27,15 @@ LABEL = {"random":"Random", "probability":"Probability", "uncertainty":"Uncertai
 def csv(path): return pd.read_csv(ROOT / path)
 def jload(path):
     with open(ROOT / path, encoding="utf-8") as f: return json.load(f)
-def save(fig, name, appendix=False, apply_tight_layout=True, svg=False):
+def save(fig, name, appendix=False, apply_tight_layout=True, svg=False, pad_inches=.1):
     dest = APP if appendix else OUT
     dest.mkdir(parents=True, exist_ok=True)
     if apply_tight_layout:
         fig.tight_layout()
-    fig.savefig(dest / f"{name}.pdf", bbox_inches="tight")
-    fig.savefig(dest / f"{name}.png", dpi=300, bbox_inches="tight")
+    fig.savefig(dest / f"{name}.pdf", bbox_inches="tight", pad_inches=pad_inches)
+    fig.savefig(dest / f"{name}.png", dpi=300, bbox_inches="tight", pad_inches=pad_inches)
     if svg:
-        fig.savefig(dest / f"{name}.svg", bbox_inches="tight")
+        fig.savefig(dest / f"{name}.svg", bbox_inches="tight", pad_inches=pad_inches)
     plt.close(fig)
 def style():
     plt.rcParams.update({"font.size": 9, "axes.labelsize": 10, "axes.titlesize": 10,
@@ -101,7 +101,7 @@ def plot_cross_dataset(ddr, ddr_base, idrid, idrid_base):
     # validation result here: these are the independent DDR test and IDRiD
     # external-test summaries, respectively.
     methods=["random","probability","uncertainty","v0","v4b","hybrid"]
-    fig,axs=plt.subplots(1,2,figsize=(10,3.9),sharey=True)
+    fig,axs=plt.subplots(1,2,figsize=(7.0,2.8),sharey=True)
     for ax, data, base, title in zip(axs,[ddr,idrid],[ddr_base,idrid_base],["DDR held-out test (n=225)","IDRiD external test (n=27)"]):
         for m in methods:
             z=data[data.selector==m].sort_values("requested_budget")
@@ -112,10 +112,10 @@ def plot_cross_dataset(ddr, ddr_base, idrid, idrid_base):
         ax.set(title=title,xlabel="Patch budget K",xticks=[5,10,25]); ax.grid(axis="y",alpha=.25)
     axs[0].set_ylabel("Pooled Dice")
     handles, labels = axs[1].get_legend_handles_labels()
-    fig.legend(handles, labels, frameon=False, fontsize=7, ncol=4,
-               loc="lower center", bbox_to_anchor=(.5, -.05))
-    fig.subplots_adjust(bottom=.28, wspace=.12)
-    save(fig,"main_cross_dataset_dice",apply_tight_layout=False)
+    fig.legend(handles, labels, frameon=False, fontsize=6.8, ncol=4,
+               loc="lower center", bbox_to_anchor=(.5, .005))
+    fig.subplots_adjust(bottom=.31, left=.10, right=.99, top=.90, wspace=.12)
+    save(fig,"main_cross_dataset_dice",apply_tight_layout=False,pad_inches=.03)
     fig,axs=plt.subplots(1,2,figsize=(10,3.9),sharey=True)
     for ax, data, base, title in zip(axs,[ddr,idrid],[ddr_base,idrid_base],["DDR held-out test (n=225)","IDRiD external test (n=27)"]):
         for m in methods:
@@ -242,7 +242,7 @@ def plot_runtime(d, base):
     points = r.merge(quality, on=["selector", "requested_budget"], how="inner", validate="one_to_one")
     if len(points) != 18:
         raise ValueError(f"Expected 18 selective quality/runtime points, got {len(points)}")
-    fig, ax=plt.subplots(figsize=(6.65,3.75))
+    fig, ax=plt.subplots(figsize=(6.5,3.0))
     markers={5:"o",10:"s",25:"^"}
     for m, z in points.groupby("selector", sort=False):
         for _, row in z.iterrows():
@@ -268,11 +268,16 @@ def plot_runtime(d, base):
     method_handles=[plt.Line2D([],[],marker="o",linestyle="",color=PALETTE[m],label=method_labels[m]) for m in ["random","probability","uncertainty","v0","v4b","hybrid"]]
     budget_handles=[plt.Line2D([],[],marker=marker,linestyle="",color="#444444",label=f"K={k}") for k,marker in markers.items()]
     pareto_handle=plt.Line2D([],[],marker="o",markerfacecolor="none",markeredgecolor="#111111",linestyle="",label="Pareto-efficient")
-    fig.legend(handles=method_handles,ncol=3,frameon=False,fontsize=6.8,loc="lower center",bbox_to_anchor=(.31,-.02))
-    fig.legend(handles=budget_handles+[plt.Line2D([],[],marker="D",color=PALETTE["coarse"],linestyle="",label="Coarse-only"),plt.Line2D([],[],marker="D",color=PALETTE["exhaustive"],linestyle="",label="Exhaustive fusion"),pareto_handle],ncol=3,frameon=False,fontsize=6.8,loc="lower center",bbox_to_anchor=(.77,-.02))
+    reference_handles=[plt.Line2D([],[],marker="D",color=PALETTE["coarse"],linestyle="",label="Coarse-only"),
+                       plt.Line2D([],[],marker="D",color=PALETTE["exhaustive"],linestyle="",label="Exhaustive fusion")]
+    fig.legend(handles=method_handles+budget_handles+reference_handles+[pareto_handle],ncol=4,
+               frameon=False,fontsize=6.4,loc="lower center",bbox_to_anchor=(.5,.005))
     ax.set(xscale="log",xlabel="End-to-end latency (s / image; log scale)",ylabel="Pooled Dice"); ax.grid(alpha=.22)
-    fig.subplots_adjust(bottom=.24,top=.97,left=.12,right=.98)
-    save(fig,"main_quality_runtime_tradeoff",apply_tight_layout=False)
+    fig.subplots_adjust(bottom=.38,top=.98,left=.12,right=.98)
+    save(fig,"main_quality_runtime_tradeoff",apply_tight_layout=False,pad_inches=.03)
+    # Retain the established filename and provide the requested descriptive alias.
+    for suffix in (".pdf", ".png"):
+        shutil.copy2(OUT / f"main_quality_runtime_tradeoff{suffix}", OUT / f"main_runtime_quality_scatter{suffix}")
     # Separate appendix zoom: same measured points, no alteration or jitter.
     fig, zoom=plt.subplots(figsize=(5.3,3.0))
     fast=all_points[all_points.mean_seconds<=.16]
@@ -372,12 +377,11 @@ def plot_oracle_reference():
     standalone = standalone[(standalone.selector == "original-benefit-oracle") &
                             (standalone.configuration == "uniform_a0.5")].copy()
     dice_gain = csv("outputs/oracle_results/dice_gain_oracle_budget.csv")
-    coverage = csv("outputs/oracle_results/oracle_budget.csv")
     uncertainty = csv("outputs/ddr_valid_v4b_uncertainty_hybrid/hybrid_selector_comparison.csv")
     uncertainty = uncertainty[uncertainty.selector == "hybrid_w0"].copy()
     baseline = csv("outputs/ddr_valid_analysis_fusion_cpu_20261204/threshold_sweep.csv")
     baseline = baseline[baseline.threshold == .5]
-    required = [standalone, dice_gain, coverage, uncertainty]
+    required = [standalone, dice_gain, uncertainty]
     if any(x.empty for x in required):
         raise ValueError("Missing saved DDR-validation oracle or uncertainty rows")
     # The two old-format oracle CSVs are documented by their paired summary as
@@ -387,10 +391,9 @@ def plot_oracle_reference():
         raise ValueError("Greedy Dice oracle is not alpha=.5")
     if not np.allclose(standalone.fusion_alpha, .5) or not np.allclose(uncertainty.fusion_alpha, .5):
         raise ValueError("Oracle comparison requires alpha=.5 throughout")
-    fig, ax = plt.subplots(figsize=(7.0, 4.15))
+    fig, ax = plt.subplots(figsize=(6.5, 3.0))
     curves=[(standalone,"Standalone-benefit oracle","#7A3E9D","-"),
             (dice_gain,"Greedy fused-Dice oracle","#D55E00","-"),
-            (coverage,"Greedy positive-coverage oracle","#009E73","--"),
             (uncertainty,"Uncertainty","#E69F00","-")]
     for frame,label,color,ls in curves:
         budget_col="requested_budget" if "requested_budget" in frame else "budget"
@@ -402,12 +405,10 @@ def plot_oracle_reference():
     ax.set(xlabel="Patch budget K (patches / image)",ylabel="Pooled Dice",xticks=[0,5,10,25],xlim=(-.8,26))
     ax.grid(axis="y",alpha=.25)
     handles, labels = ax.get_legend_handles_labels()
-    fig.legend(handles, labels, frameon=False, ncol=2, fontsize=7,
-               loc="lower center", bbox_to_anchor=(.5,.01))
-    ax.text(.01,.97,"DDR validation (n=149), uniform overlap, fusion α=0.5, threshold=0.5\nAll oracle curves use ground truth and are non-deployable.",
-            transform=ax.transAxes,fontsize=7,va="top",bbox={"facecolor":"white","edgecolor":"none","alpha":.9})
-    fig.subplots_adjust(bottom=.28, top=.96)
-    save(fig,"main_oracle_refinement",apply_tight_layout=False)
+    fig.legend(handles, labels, frameon=False, ncol=3, fontsize=7,
+               loc="lower center", bbox_to_anchor=(.5,.005))
+    fig.subplots_adjust(bottom=.27, left=.12, right=.98, top=.98)
+    save(fig,"main_oracle_refinement",apply_tight_layout=False,pad_inches=.03)
     # Preserve the existing appendix filename as an alias for paper sources
     # that already reference it.
     APP.mkdir(parents=True, exist_ok=True)
@@ -765,7 +766,7 @@ Quantitative figures are regenerated by `python scripts/generate_final_figures.p
 | `main_idrid_fp_vs_budget` / `main_idrid_froc` | frozen IDRiD selector CSVs and baseline FROC CSV | External FP burden and FROC; curves are baselines and selector markers are fixed-threshold points. |
 | `main_cross_dataset_dice` / `main_cross_dataset_lesion_sensitivity` | DDR and IDRiD frozen summaries | Side-by-side, never pooled across datasets. |
 | `main_mlp_ablation_summary` | OOF variant seed aggregates and corrected ranking CSV | Grouped OOF standalone-benefit ranking by selector variant and K. V1--V4c whiskers are ±1 SD across three saved seeds; V0 is a single recovered aggregate. This is not downstream quality. |
-| `main_oracle_refinement` | compatible DDR-validation CSV/JSON artifacts | Standalone-benefit, greedy fused-Dice, positive-coverage, and uncertainty selections with coarse-only/exhaustive references; uniform overlap, alpha=0.5, threshold=0.5. Oracles use ground truth and are non-deployable. |
+| `main_oracle_refinement` | compatible DDR-validation CSV/JSON artifacts | Standalone-benefit, greedy fused-Dice, and uncertainty selections with coarse-only/exhaustive references; uniform overlap, alpha=0.5, threshold=0.5. Oracles use ground truth and are non-deployable. |
 | `mlp_selector_architecture` | `src/models/selector.py` and saved feature schemas | Coarse-derived candidate features feed a 32--16 hidden-layer MLP. Training target construction is explicitly separate from inference. |
 | `main_heldout_lesion_sensitivity_vs_budget` | same | Held-out lesion sensitivity by budget. Fixed threshold 0.5 only. |
 | `main_heldout_fp_vs_budget` | same | False-positive burden per image. This is an image average, unlike pooled Dice. |
